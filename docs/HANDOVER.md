@@ -2,14 +2,15 @@
 
 ## 2026-12-17 晚班（20-24 班）
 
-### 本班产出（4 版全部 QEMU 实测验收并挂 Release）
+### 本班产出（5 版全部 QEMU 实测验收并挂 Release）
 
 | 版本 | 内容 | 提交 | 标签 |
 |------|------|------|------|
 | v0.3 | 串口输入回显（RX 路径）：uart_getc 轮询 RXFE，回显含换行/退格 | 26cdf95 | v0.3-arm-echo |
 | v0.4 | C 环境首个内核函数：.bss 清零 + kernel_main，算术自检通过 | 26fcacb | v0.4-arm-cenv |
 | v0.5 | 迷你 shell：C 读行 + 命令解析（help/ver/echo/clear） | d4a6ac0 | v0.5-arm-shell |
-| v0.6 | shell 新增 uptime：读通用定时器（CNTFRQ/CNTPCT），62.5MHz | 本班末次提交 | v0.6-arm-uptime |
+| v0.6 | shell 新增 uptime：读通用定时器（CNTFRQ/CNTPCT），62.5MHz | ead925a | v0.6-arm-uptime |
+| v0.7 | GICv2 + 虚拟定时器中断：完整上下文保存/eret，每秒 IRQ，tick 打印 | 本班末次提交 | v0.7-arm-gic-timer |
 
 ### 本班踩坑（已记入 docs/BOOTSTRAP.md 对应小节）
 
@@ -17,7 +18,10 @@
    C 接入后必须改 AAPCS 第一参数 w0。症状：C 调用打印全 0x56（w1 残留的字符串地址低位）。
 2. **（v0.5）uart_getc/uart_putc 要 .global**：v0.3 时只被汇编内部调用，C 链接时
    undefined reference，补 .global 即可。
-3. **（环境）aarch64 gcc 安装**：apt 解析器坏，deb 直取法装 gcc-13-aarch64-linux-gnu +
+3. **（v0.7）虚拟定时器 INTID=27，不是 43**：PPI 直接占 INTID 16-31，"+16" 是 SPI 偏移。
+   按 43 匹配 → handler 不认中断、只 EOIR 不重装 → 中断风暴假死。
+   定位：关 IRQ 忙等后直接读 GICC_IAR，实测 27。
+4. **（环境）aarch64 gcc 安装**：apt 解析器坏，deb 直取法装 gcc-13-aarch64-linux-gnu +
    cpp-13-aarch64-linux-gnu；dpkg 对 zlib1g postinst 报错可忽略，二进制可用。
    编译参数：`-ffreestanding -nostdlib -fno-builtin -mgeneral-regs-only`。
 
@@ -29,6 +33,7 @@
 
 ### 下一班建议（按 README 路线）
 
-- GIC 中断 + 定时器中断（v0.6 已读计数器，下一步接 GICv2 使能 IRQ，向量表已就位）
-- 或：shell 加更多基础设施（内存读写命令、简单内存分配器），为页表铺路
+- ~~GIC 中断 + 定时器中断~~（v0.7 已完成：GICv2 + 虚拟定时器，每秒 IRQ）
+- 页表 + MMU：恒等映射起步，为内核内存管理铺路
+- 或：shell 加内存读写命令（配合页表验证）、简单内存分配器
 - 注意：QEMU -kernel ELF 直启仍够用，UEFI/U-Boot 继续暂缓

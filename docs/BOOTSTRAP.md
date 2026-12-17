@@ -1,5 +1,25 @@
 # ARM 裸机点灯：构建与运行手册（晚班交接）
 
+## 第七步成果（2026-12-17 晚班，v0.7）
+
+GICv2 + 虚拟定时器中断跑通。QEMU 实测（连跑 3 次一致）：
+
+```
+v0.7 shell online, type 'help' (timer IRQ on)
+xhg> [tick 5s]
+[tick 10s]
+uptime
+uptime: 11s (ticks 748620951 @ 62500000Hz)
+```
+
+- 定时器每 1 秒触发 IRQ，每 5 秒打印 `[tick Ns]`；中断期间 shell 交互正常（异步中断 + eret）
+- IRQ 向量项改为完整上下文保存/恢复（x0-x30 + ELR + SPSR，288 字节帧），eret 返回
+- GICv2 初始化（C 侧）：GICC_PMR=0xFF → GICD_ISENABLER0 bit27 → GICC_CTLR=1 → GICD_CTLR=1
+- **大坑：虚拟定时器 INTID 是 27，不是 43**。PPI 直接占 INTID 16-31，"+16" 是 SPI 的偏移；
+  首版按 43 匹配导致 handler 不认识中断、只写 EOIR 不重装 → 中断风暴，系统假死。
+  定位手段：关 IRQ 忙等 2 秒后直接读 GICC_IAR，实测返回 27，一锤定音。
+- 定时器寄存器：CNTV_TVAL_EL0 一次性（须在 handler 重装），CNTV_CTL_EL0 bit0 使能
+
 ## 第六步成果（2026-12-17 晚班，v0.6）
 
 shell 新增 `uptime` 命令，读 ARM 通用定时器。QEMU 实测：

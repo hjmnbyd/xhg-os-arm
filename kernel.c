@@ -1,14 +1,9 @@
-/* XHG OS ARM — v0.6：迷你 shell + uptime（通用定时器）
- * kernel_main 打印横幅后进入 shell 主循环
- * 串口收发复用 start.S 的 uart_getc / uart_puts / uart_putc（AAPCS）
+/* XHG OS ARM — v0.7：GICv2 + 虚拟定时器中断
+ * kernel_main 初始化 GIC + 定时器后进入 shell 主循环
+ * IRQ 由 start.S 的 irq_entry 保存现场后调进 irq_handler
  *
- * 支持命令：
- *   help        — 列出命令
- *   ver         — 打印版本
- *   echo <...>  — 原样回显参数
- *   uptime      — 开机秒数（CNTPCT_EL0 / CNTFRQ_EL0）
- *   clear       — 清屏（ANSI）
- *   其他        — 提示未知命令
+ * 支持命令：help / ver / echo <text> / uptime / clear
+ * 中断：虚拟定时器每 1 秒触发一次，每 5 秒打印 "tick Ns"
  */
 
 #define BUF_LEN 128
@@ -18,7 +13,51 @@ extern void uart_putc(unsigned int c);
 extern unsigned int uart_getc(void);
 extern unsigned long read_cntfrq(void);
 extern unsigned long read_cntpct(void);
+extern void write_cntv_tval(unsigned long v);
+extern void write_cntv_ctl(unsigned long v);
+extern unsigned long read_cntv_ctl(void);
 extern void hang(void);
+
+/* ---- GICv2（QEMU virt：GICD 0x08000000，GICC 0x08010000）---- */
+#define GICD_CTLR    (*(volatile unsigned int *)0x08000000)
+#define GICD_ISENABLER0 (*(volatile unsigned int *)0x08000100)
+#define GICC_CTLR    (*(volatile unsigned int *)0x08010000)
+#define GICC_PMR     (*(volatile unsigned int *)0x08010004)
+#define GICC_IAR     (*(volatile unsigned int *)0x0801000Cu)
+#define GICC_EOIR    (*(volatile unsigned int *)0x08010010u)
+
+/* 虚拟定时器 PPI：INTID 27（PPI 直接占 INTID 16-31，QEMU virt 实测 IAR=27） */
+#define IRQ_VTIMER   27
+
+static unsigned long g_freq;
+static volatile unsigned int g_ticks;
+static void uart_putdec(unsigned long v);
+
+static void gic_init(void)
+{
+    GICC_PMR = 0xFF;              /* 优先级全放行 */
+    GICD_ISENABLER0 = (1u << 27); /* 使能 PPI 27（虚拟定时器），banked 寄存器 */
+    GICC_CTLR = 1;                /* GIC CPU 接口使能 */
+    GICD_CTLR = 1;                /* GIC 分发器使能 */
+}
+
+/* 由 start.S 的 irq_entry 调用，返回后 eret */
+void irq_handler(void)
+{
+    unsigned int iar = GICC_IAR;
+    unsigned int id = iar & 0x3FF;
+
+    if (id == IRQ_VTIMER) {
+        g_ticks++;
+        write_cntv_tval(g_freq);          /* 重装 1 秒 */
+        if (g_ticks % 5 == 0) {
+            uart_puts("[tick ");
+            uart_putdec(g_ticks);
+            uart_puts("s]\r\n");
+        }
+    }
+    GICC_EOIR = iar;                      /* 写 EOIR 结束中断 */
+}
 
 static char buf[BUF_LEN];   /* 故意放 .bss，顺带验证 v0.4 的清零逻辑 */
 
@@ -145,7 +184,15 @@ static void exec_line(const char *line)
 void kernel_main(void)
 {
     uart_puts("C kernel_main entered!\n");
-    uart_puts("v0.5 shell online, type 'help'\n");
+
+    /* v0.7：GIC + 虚拟定时器，每秒一次 IRQ */
+    g_freq = read_cntfrq();
+    gic_init();
+    write_cntv_tval(g_freq);      /* 1 秒后第一响 */
+    write_cntv_ctl(1);            /* 使能虚拟定时器 */
+    __asm__ volatile("msr daifclr, #2" ::: "memory");  /* 开 IRQ */
+
+    uart_puts("v0.7 shell online, type 'help' (timer IRQ on)\n");
 
     for (;;) {
         uart_puts("xhg> ");

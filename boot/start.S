@@ -1,10 +1,13 @@
-/* XHG OS ARM — v0.5：迷你 shell（C 读行 + 命令解析）
+/* XHG OS ARM — v0.7：GICv2 + 虚拟定时器中断
  * 机型：QEMU aarch64 virt；装载点 0x40080000（-kernel ELF 直启）
  * PL011 UART 基址 0x09000000：
  *   写 DR 前查 FR.TXFF（bit5）为 0；读 DR 前查 FR.RXFE（bit4）为 0（0=有数据）
  *
- * v0.5：kernel_main 升级为 shell 主循环（help/ver/echo/clear），串口驱动不变
- * 遗产：v0.4 C 环境（.bss 清零 + AAPCS 传参）、v0.3 RX 路径（uart_getc）
+ * v0.7 新增：
+ * 1. IRQ 向量项走完整上下文保存/恢复（eret 返回），不再复用 exc_taken
+ * 2. 定时器相关辅助：写 CNTV_TVAL / CNTV_CTL（GIC 初始化在 C 侧做）
+ *
+ * 遗产：v0.6 uptime、v0.5 shell、v0.4 C 环境、v0.3 RX 路径
  */
 .section .text
 .global _start
@@ -14,6 +17,10 @@
 .global uart_puthex8
 .global read_cntfrq
 .global read_cntpct
+.global write_cntv_tval
+.global write_cntv_ctl
+.global read_cntv_ctl
+.global irq_entry
 .global hang
 
 // ---- 寄存器常量 ----
@@ -88,6 +95,76 @@ read_cntfrq:
 read_cntpct:
     mrs  x0, cntpct_el0
     ret
+
+// ---- write_cntv_tval：x0 = 倒计数值（CNTV_TVAL_EL0）----
+write_cntv_tval:
+    msr  cntv_tval_el0, x0
+    ret
+
+// ---- write_cntv_ctl：x0 = 控制字（CNTV_CTL_EL0，bit0=enable）----
+write_cntv_ctl:
+    msr  cntv_ctl_el0, x0
+    isb
+    ret
+
+// ---- read_cntv_ctl：返回 x0 = CNTV_CTL_EL0 ----
+read_cntv_ctl:
+    mrs  x0, cntv_ctl_el0
+    ret
+
+// ---- IRQ 完整上下文：保存 x0-x30 + ELR + SPSR（288 字节帧）----
+.macro IRQ_SAVE
+    sub  sp, sp, #288
+    stp  x0, x1,  [sp, #0]
+    stp  x2, x3,  [sp, #16]
+    stp  x4, x5,  [sp, #32]
+    stp  x6, x7,  [sp, #48]
+    stp  x8, x9,  [sp, #64]
+    stp  x10, x11, [sp, #80]
+    stp  x12, x13, [sp, #96]
+    stp  x14, x15, [sp, #112]
+    stp  x16, x17, [sp, #128]
+    stp  x18, x19, [sp, #144]
+    stp  x20, x21, [sp, #160]
+    stp  x22, x23, [sp, #176]
+    stp  x24, x25, [sp, #192]
+    stp  x26, x27, [sp, #208]
+    stp  x28, x29, [sp, #224]
+    str  x30,     [sp, #240]
+    mrs  x22, elr_el1
+    mrs  x23, spsr_el1
+    stp  x22, x23, [sp, #256]
+.endm
+
+.macro IRQ_RESTORE
+    ldp  x22, x23, [sp, #256]
+    msr  elr_el1, x22
+    msr  spsr_el1, x23
+    ldp  x0, x1,  [sp, #0]
+    ldp  x2, x3,  [sp, #16]
+    ldp  x4, x5,  [sp, #32]
+    ldp  x6, x7,  [sp, #48]
+    ldp  x8, x9,  [sp, #64]
+    ldp  x10, x11, [sp, #80]
+    ldp  x12, x13, [sp, #96]
+    ldp  x14, x15, [sp, #112]
+    ldp  x16, x17, [sp, #128]
+    ldp  x18, x19, [sp, #144]
+    ldp  x20, x21, [sp, #160]
+    ldp  x22, x23, [sp, #176]
+    ldp  x24, x25, [sp, #192]
+    ldp  x26, x27, [sp, #208]
+    ldp  x28, x29, [sp, #224]
+    ldr  x30,     [sp, #240]
+    add  sp, sp, #288
+    eret
+.endm
+
+// ---- IRQ 入口：保存现场 → C 处理器 → 恢复现场 → eret ----
+irq_entry:
+    IRQ_SAVE
+    bl   irq_handler
+    IRQ_RESTORE
 
 // ---- uart_puts：x0 = 以 0 结尾的字符串地址 ----
 uart_puts:
@@ -164,10 +241,8 @@ hn_wait:
     mov  x25, #\offset
     mrs  x26, esr_el1
     b    exc_taken
-    .elseif \kind == 1  // irq
-    mov  x25, #\offset
-    mov  x26, #0
-    b    exc_taken
+    .elseif \kind == 1  // irq：完整上下文保存/恢复，eret 返回
+    b    irq_entry
     .elseif \kind == 2  // fiq
     mov  x25, #\offset
     mov  x26, #0
