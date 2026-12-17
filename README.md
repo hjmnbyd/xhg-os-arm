@@ -9,9 +9,11 @@ XHG OS 的 ARM64 移植战线。x86 主线见 [hjmnbyd/xhg-os](https://github.co
 
 ## 起步路线
 
-1. QEMU aarch64 virt + PL011 裸机 hello world（串口打字）
+1. QEMU aarch64 virt + PL011 裸机 hello world（串口打字）✅ **已完成（2026-12-17）**
 2. 引导选型（QEMU -kernel 直启 → 再看 U-Boot/EFI）
 3. 内核适配：内存图、异常向量、页表——按 ARM 的规矩来，不照抄 x86 布局
+
+构建与运行见 [docs/BOOTSTRAP.md](docs/BOOTSTRAP.md)。
 
 ## 从 x86 线带走的架构级教训（RX DMA 案定谳后迁移）
 
