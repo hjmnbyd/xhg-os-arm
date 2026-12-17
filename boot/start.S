@@ -1,15 +1,19 @@
-/* XHG OS ARM — v0.3：串口输入回显（RX 路径）
+/* XHG OS ARM — v0.4：C 环境首个内核函数
  * 机型：QEMU aarch64 virt；装载点 0x40080000（-kernel ELF 直启）
  * PL011 UART 基址 0x09000000：
  *   写 DR 前查 FR.TXFF（bit5）为 0；读 DR 前查 FR.RXFE（bit4）为 0（0=有数据）
  *
- * v0.3 新增：
- * 1. uart_getc：轮询 RXFE，读 DR 返回字符
- * 2. 回显主循环：提示符 "> "，逐字符回显；\r/\n 换行回显并重新出提示符
- * 3. 退格（0x08/0x7F）：回显 "\b \b" 抹掉上一个字符
+ * v0.4 新增：
+ * 1. 清零 .bss（C 环境约定）
+ * 2. 跳入 C：kernel_main（kernel.c），串口驱动保持汇编实现供 C 调用
+ *
+ * v0.3 遗产：串口输入回显（uart_getc 轮询 RXFE、回显含换行与退格处理）
  */
 .section .text
 .global _start
+.global uart_puts
+.global uart_puthex8
+.global hang
 
 // ---- 寄存器常量 ----
 .equ UART_BASE, 0x09000000
@@ -47,49 +51,27 @@ _start:
 exc_taken:
     ldr  x0, =msg_exc
     bl   uart_puts
-    lsr  w1, w26, #ESR_EC_SHIFT
-    and  w1, w1, #ESR_EC_MASK
+    lsr  w0, w26, #ESR_EC_SHIFT
+    and  w0, w0, #ESR_EC_MASK
     bl   uart_puthex8
     ldr  x0, =msg_nl
     bl   uart_puts
 
-    // v0.3：向量表验证通过后进入回显主循环
-    ldr  x0, =msg_echo_on
-    bl   uart_puts
-    bl   prompt
-echo_loop:
-    bl   uart_getc            // w0 = 收到的字符
-    // 回车或换行 → 换行 + 新提示符
-    cmp  w0, #'\r'
-    beq  echo_newline
-    cmp  w0, #'\n'
-    beq  echo_newline
-    // 退格 → "\b \b"
-    cmp  w0, #0x08
-    beq  echo_backspace
-    cmp  w0, #0x7F
-    beq  echo_backspace
-    // 普通字符直接回显
-    bl   uart_putc
-    b    echo_loop
-echo_newline:
-    ldr  x0, =msg_crlf
-    bl   uart_puts
-    bl   prompt
-    b    echo_loop
-echo_backspace:
-    ldr  x0, =msg_bs
-    bl   uart_puts
-    b    echo_loop
+    // v0.4：向量表验证通过后，清零 .bss，跳入 C 内核
+    ldr  x0, =__bss_start
+    ldr  x1, =__bss_end
+    b    clear_bss
+clear_loop:
+    strb wzr, [x0], #1        // 逐字节清零，不依赖对齐
+clear_bss:
+    cmp  x0, x1
+    blo  clear_loop
 
-// ---- prompt：打印 "> " ----
-prompt:
-    stp  x29, x30, [sp, #-16]!
-    mov  x29, sp
-    ldr  x0, =msg_prompt
+    bl   kernel_main           // C 环境首个内核函数，不返回
+
+    ldr  x0, =msg_fail
     bl   uart_puts
-    ldp  x29, x30, [sp], #16
-    ret
+    bl   hang
 
 // ---- 死循环 ----
 hang:
@@ -138,14 +120,14 @@ gc_wait:
     ldp  x29, x30, [sp], #16
     ret
 
-// ---- uart_puthex8：w1 = 要打印的 8 位十六进制（打印 2 个字符）----
+// ---- uart_puthex8：w0 = 要打印的 8 位十六进制（打印 2 个字符，AAPCS 第一参数）----
 uart_puthex8:
     stp  x29, x30, [sp, #-16]!
     mov  x29, sp
     ldr  x2, =UART_BASE
-    ubfx w3, w1, #4, #4
+    ubfx w3, w0, #4, #4
     bl   hex_nibble
-    ubfx w3, w1, #0, #4
+    ubfx w3, w0, #0, #4
     bl   hex_nibble
     ldp  x29, x30, [sp], #16
     ret
@@ -212,13 +194,5 @@ msg_exc:     .ascii "EXC taken, EC="
              .byte 0
 msg_nl:      .ascii "\n"
              .byte 0
-msg_echo_on: .ascii "v0.3 echo online, type away:\n"
-             .byte 0
-msg_prompt:  .ascii "> "
-             .byte 0
-msg_crlf:    .ascii "\r\n"
-             .byte 0
-msg_bs:      .ascii "\b \b"
-             .byte 0
-msg_fail:    .ascii "FAIL: exception not taken!\n"
+msg_fail:    .ascii "FAIL: kernel_main returned!\n"
              .byte 0

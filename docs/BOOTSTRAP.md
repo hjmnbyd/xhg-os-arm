@@ -1,5 +1,37 @@
 # ARM 裸机点灯：构建与运行手册（晚班交接）
 
+## 第四步成果（2026-12-17 晚班，v0.4）
+
+C 环境首个内核函数跑通。QEMU 实测（连跑 3 次一致）：
+
+```
+XHG OS ARM64: hello from PL011!
+EXC taken, EC=00
+C kernel_main entered!
+sum(1..100) = 0x000013BA
+0xDEADBEEF ^ 0xFFFF = 0xDEAD4110
+v0.4 C environment OK
+```
+
+- `kernel_main`（kernel.c）：C 循环算 sum(1..100)=0x13BA、异或校验，证明 C 算术与调用链正常
+- start.S 新增：`.bss` 逐字节清零后 `bl kernel_main`
+- 串口驱动保持汇编（uart_puts/uart_puthex8），已改为 AAPCS 第一参数 w0
+  （踩坑：v0.2 版 uart_puthex8 读 w1，是给汇编调用方用的私有约定；C 接入后必须改 w0，
+   首版 C 调用打印全 0x56 即此因——w1 残留值恰好是字符串地址低位）
+
+## 第三步成果（2026-12-17 晚班，v0.3）
+
+串口输入回显（RX 路径）跑通，QEMU 管道喂输入实测（连跑 3 次一致）：
+
+```
+> hi xhg
+> abc Z
+```
+
+- `uart_getc`：轮询 FR.RXFE（bit4，0=有数据），读 DR 取低 8 位
+- 回显主循环：普通字符直显、\r/\n 换行出提示符、退格（0x08/0x7F）回显 "\b \b" 抹字
+- 测试技巧：`printf 'hi\r\n' | qemu-system-aarch64 ... -serial stdio`，输出重定向落文件
+
 ## 第一步成果（2026-12-17 晚班）
 
 QEMU aarch64 virt + PL011 裸机 hello world 已跑通，串口稳定输出：
@@ -22,13 +54,18 @@ vectors + stack OK, C env ready
 - 栈：`__stack_top` 由链接脚本 `link.ld` 定义（.bss 后 16 字节对齐 + 16 KiB）
 - 向量表：EL1 全套 16 项（VBAR_EL1），每项 0x80 字节对齐，宏展开
 
-## 构建（v0.2 起用链接脚本）
+## 构建（v0.4 起含 C）
 
 ```bash
 cd /root/workspace/xhg-os-arm
 aarch64-linux-gnu-as boot/start.S -o boot/start.o
-aarch64-linux-gnu-ld -T link.ld boot/start.o -o boot/xhg-arm-hello.elf
+aarch64-linux-gnu-gcc-13 -ffreestanding -nostdlib -fno-builtin -mgeneral-regs-only -c kernel.c -o kernel.o
+aarch64-linux-gnu-ld -T link.ld boot/start.o kernel.o -o boot/xhg-arm-hello.elf
 ```
+
+- C 编译器：`aarch64-linux-gnu-gcc-13`（deb 直取法安装，见 user-skills/aarch64-dev-kit；
+  dpkg 对 zlib1g postinst 报错可忽略，二进制可用）
+- `-mgeneral-regs-only`：不用浮点/SIMD，省得碰 FPEN 位；`-fno-builtin` 防止编译器自作主张生成依赖运行时的调用
 
 ## 运行
 
