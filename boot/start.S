@@ -1,17 +1,16 @@
-/* XHG OS ARM — v0.4：C 环境首个内核函数
+/* XHG OS ARM — v0.5：迷你 shell（C 读行 + 命令解析）
  * 机型：QEMU aarch64 virt；装载点 0x40080000（-kernel ELF 直启）
  * PL011 UART 基址 0x09000000：
  *   写 DR 前查 FR.TXFF（bit5）为 0；读 DR 前查 FR.RXFE（bit4）为 0（0=有数据）
  *
- * v0.4 新增：
- * 1. 清零 .bss（C 环境约定）
- * 2. 跳入 C：kernel_main（kernel.c），串口驱动保持汇编实现供 C 调用
- *
- * v0.3 遗产：串口输入回显（uart_getc 轮询 RXFE、回显含换行与退格处理）
+ * v0.5：kernel_main 升级为 shell 主循环（help/ver/echo/clear），串口驱动不变
+ * 遗产：v0.4 C 环境（.bss 清零 + AAPCS 传参）、v0.3 RX 路径（uart_getc）
  */
 .section .text
 .global _start
 .global uart_puts
+.global uart_putc
+.global uart_getc
 .global uart_puthex8
 .global hang
 

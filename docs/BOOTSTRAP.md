@@ -1,5 +1,25 @@
 # ARM 裸机点灯：构建与运行手册（晚班交接）
 
+## 第五步成果（2026-12-17 晚班，v0.5）
+
+迷你 shell 跑通。QEMU 管道喂输入实测（连跑 3 次一致）：
+
+```
+xhg> help
+commands: help, ver, echo <text>, clear
+xhg> ver
+XHG OS ARM64 v0.5-shell (aarch64, QEMU virt)
+xhg> echo hello arm
+hello arm
+xhg> foo
+unknown: foo  (try 'help')
+```
+
+- `readline`：逐字符读行，回显、退格抹字、\r 结束补 \n、缓冲满丢弃
+- 命令解析：help / ver / echo <text>（跳过前导空格）/ clear（ANSI 清屏）/ 未知命令提示
+- start.S 补 `.global uart_putc/uart_getc`（C 侧链接需要，v0.3 时只被汇编内部调用）
+- shell 输入缓冲放在 .bss，顺带验证 v0.4 清零逻辑
+
 ## 第四步成果（2026-12-17 晚班，v0.4）
 
 C 环境首个内核函数跑通。QEMU 实测（连跑 3 次一致）：
