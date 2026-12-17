@@ -1,13 +1,13 @@
-/* XHG OS ARM — v0.7：GICv2 + 虚拟定时器中断
+/* XHG OS ARM — v0.8：MMU 恒等映射
  * 机型：QEMU aarch64 virt；装载点 0x40080000（-kernel ELF 直启）
  * PL011 UART 基址 0x09000000：
  *   写 DR 前查 FR.TXFF（bit5）为 0；读 DR 前查 FR.RXFE（bit4）为 0（0=有数据）
  *
- * v0.7 新增：
- * 1. IRQ 向量项走完整上下文保存/恢复（eret 返回），不再复用 exc_taken
- * 2. 定时器相关辅助：写 CNTV_TVAL / CNTV_CTL（GIC 初始化在 C 侧做）
+ * v0.8 新增：
+ * 1. mmu_enable：装 MAIR/TCR/TTBR0 后置 SCTLR.M，恒等映射下开 MMU
+ * 2. read_sctlr：shell 的 mmu 命令读回验证
  *
- * 遗产：v0.6 uptime、v0.5 shell、v0.4 C 环境、v0.3 RX 路径
+ * 遗产：v0.7 GIC+定时器中断、v0.6 uptime、v0.5 shell、v0.4 C 环境、v0.3 RX 路径
  */
 .section .text
 .global _start
@@ -21,6 +21,8 @@
 .global write_cntv_ctl
 .global read_cntv_ctl
 .global irq_entry
+.global mmu_enable
+.global read_sctlr
 .global hang
 
 // ---- 寄存器常量 ----
@@ -165,6 +167,24 @@ irq_entry:
     IRQ_SAVE
     bl   irq_handler
     IRQ_RESTORE
+
+// ---- mmu_enable：x0=MAIR, x1=TCR, x2=TTBR0，装表后置 SCTLR.M 开 MMU ----
+// 调用前页表必须已填好且恒等映射当前 PC 所在区域
+mmu_enable:
+    msr  mair_el1, x0
+    msr  tcr_el1, x1
+    msr  ttbr0_el1, x2
+    isb
+    mrs  x3, sctlr_el1
+    orr  x3, x3, #1          // SCTLR.M = 1
+    msr  sctlr_el1, x3
+    isb
+    ret
+
+// ---- read_sctlr：返回 x0 = SCTLR_EL1 ----
+read_sctlr:
+    mrs  x0, sctlr_el1
+    ret
 
 // ---- uart_puts：x0 = 以 0 结尾的字符串地址 ----
 uart_puts:

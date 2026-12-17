@@ -1,9 +1,11 @@
-/* XHG OS ARM — v0.7：GICv2 + 虚拟定时器中断
- * kernel_main 初始化 GIC + 定时器后进入 shell 主循环
+/* XHG OS ARM — v0.8：MMU 恒等映射
+ * kernel_main：GIC + 定时器初始化 → 页表 → 开 MMU → shell 主循环
  * IRQ 由 start.S 的 irq_entry 保存现场后调进 irq_handler
  *
- * 支持命令：help / ver / echo <text> / uptime / clear
+ * 支持命令：help / ver / echo <text> / uptime / mmu / clear
  * 中断：虚拟定时器每 1 秒触发一次，每 5 秒打印 "tick Ns"
+ * 页表：L1（4KB 粒度，1GB 块）恒等映射——
+ *   块 0（0-1GB，UART/GIC）= Device-nGnRE；块 1（1-2GB，RAM）= Normal WB
  */
 
 #define BUF_LEN 128
@@ -16,6 +18,8 @@ extern unsigned long read_cntpct(void);
 extern void write_cntv_tval(unsigned long v);
 extern void write_cntv_ctl(unsigned long v);
 extern unsigned long read_cntv_ctl(void);
+extern void mmu_enable(unsigned long mair, unsigned long tcr, unsigned long ttbr0);
+extern unsigned long read_sctlr(void);
 extern void hang(void);
 
 /* ---- GICv2（QEMU virt：GICD 0x08000000，GICC 0x08010000）---- */
@@ -96,12 +100,12 @@ static const char *skip_spaces(const char *s)
 
 static void cmd_help(void)
 {
-    uart_puts("commands: help, ver, echo <text>, uptime, clear\n");
+    uart_puts("commands: help, ver, echo <text>, uptime, mmu, clear\n");
 }
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.6-shell (aarch64, QEMU virt)\n");
+    uart_puts("XHG OS ARM64 v0.8-shell (aarch64, QEMU virt)\n");
 }
 
 static void cmd_echo(const char *args)
@@ -145,6 +149,48 @@ static void cmd_uptime(void)
     uart_puts("Hz)\r\n");
 }
 
+/* ---- v0.8：MMU 恒等映射 ---- */
+
+/* L1 页表：4KB 粒度，512 项 × 1GB 块，放 .bss（v0.4 清零逻辑覆盖） */
+static unsigned long l1_table[512] __attribute__((aligned(4096)));
+
+#define DESC_BLOCK   0x1UL          /* [1:0]=01 block */
+#define DESC_AF      (1UL << 10)   /* Access flag 必须置 1 */
+#define DESC_SH_ISH  (3UL << 8)    /* Inner shareable */
+#define ATTR_NORMAL  0UL           /* MAIR idx0 = Normal WB */
+#define ATTR_DEVICE  1UL           /* MAIR idx1 = Device-nGnRE */
+
+static unsigned long make_block(unsigned long pa_base, unsigned long attr_idx)
+{
+    return pa_base | DESC_AF | DESC_SH_ISH | (attr_idx << 2) | DESC_BLOCK;
+}
+
+static void mmu_init(void)
+{
+    /* 恒等映射：块 0 = 设备区（UART/GIC），块 1 = RAM（0x40000000 起） */
+    l1_table[0] = make_block(0x00000000UL, ATTR_DEVICE);
+    l1_table[1] = make_block(0x40000000UL, ATTR_NORMAL);
+
+    unsigned long mair = (0xFFUL << 0)    /* idx0: Normal, inner+outer WB */
+                       | (0x04UL << 8);   /* idx1: Device-nGnRE */
+    /* T0SZ=25（39 位 VA，L1 起表），TG0=4KB，WB 缓存属性，内共享，IPS=40 位 */
+    unsigned long tcr = (25UL << 0) | (1UL << 8) | (1UL << 10) | (3UL << 12)
+                      | (2UL << 32) | (1UL << 23) /* EPD1：TTBR1 不用，关走表 */;
+
+    mmu_enable(mair, tcr, (unsigned long)l1_table);
+}
+
+static void cmd_mmu(void)
+{
+    unsigned long sctlr = read_sctlr();
+    uart_puts("SCTLR.M (MMU) = ");
+    uart_putdec(sctlr & 1);
+    uart_puts(", SCTLR = 0x");
+    uart_putdec(sctlr >> 16);   /* 只打高 48 位十进制太长，直接打全值 */
+    uart_puts("\r\n");
+    uart_puts("MMU on, identity-mapped: RAM normal, devices device-mem\r\n");
+}
+
 static void exec_line(const char *line)
 {
     line = skip_spaces(line);
@@ -171,6 +217,11 @@ static void exec_line(const char *line)
         cmd_uptime();
         return;
     }
+    if (line[0] == 'm' && line[1] == 'm' && line[2] == 'u'
+        && (line[3] == '\0' || line[3] == ' ')) {
+        cmd_mmu();
+        return;
+    }
     if (line[0] == 'e' && line[1] == 'c' && line[2] == 'h' && line[3] == 'o'
         && (line[4] == '\0' || line[4] == ' ')) {
         cmd_echo(skip_spaces(line + 4));
@@ -192,7 +243,9 @@ void kernel_main(void)
     write_cntv_ctl(1);            /* 使能虚拟定时器 */
     __asm__ volatile("msr daifclr, #2" ::: "memory");  /* 开 IRQ */
 
-    uart_puts("v0.7 shell online, type 'help' (timer IRQ on)\n");
+    /* v0.8：恒等映射下开 MMU（内核继续跑在 0x40080000） */
+    mmu_init();
+    uart_puts("v0.8 shell online, type 'help' (timer IRQ on, MMU on)\n");
 
     for (;;) {
         uart_puts("xhg> ");

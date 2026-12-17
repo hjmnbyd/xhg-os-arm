@@ -2,7 +2,7 @@
 
 ## 2026-12-17 晚班（20-24 班）
 
-### 本班产出（5 版全部 QEMU 实测验收并挂 Release）
+### 本班产出（6 版全部 QEMU 实测验收并挂 Release）
 
 | 版本 | 内容 | 提交 | 标签 |
 |------|------|------|------|
@@ -10,7 +10,8 @@
 | v0.4 | C 环境首个内核函数：.bss 清零 + kernel_main，算术自检通过 | 26fcacb | v0.4-arm-cenv |
 | v0.5 | 迷你 shell：C 读行 + 命令解析（help/ver/echo/clear） | d4a6ac0 | v0.5-arm-shell |
 | v0.6 | shell 新增 uptime：读通用定时器（CNTFRQ/CNTPCT），62.5MHz | ead925a | v0.6-arm-uptime |
-| v0.7 | GICv2 + 虚拟定时器中断：完整上下文保存/eret，每秒 IRQ，tick 打印 | 本班末次提交 | v0.7-arm-gic-timer |
+| v0.7 | GICv2 + 虚拟定时器中断：完整上下文保存/eret，每秒 IRQ，tick 打印 | 6b71cc9 | v0.7-arm-gic-timer |
+| v0.8 | MMU 恒等映射：L1 页表（设备/内存分属性），SCTLR.M=1，shell 验证 | 本班末次提交 | v0.8-arm-mmu |
 
 ### 本班踩坑（已记入 docs/BOOTSTRAP.md 对应小节）
 
@@ -33,7 +34,9 @@
 
 ### 下一班建议（按 README 路线）
 
-- ~~GIC 中断 + 定时器中断~~（v0.7 已完成：GICv2 + 虚拟定时器，每秒 IRQ）
-- 页表 + MMU：恒等映射起步，为内核内存管理铺路
-- 或：shell 加内存读写命令（配合页表验证）、简单内存分配器
+- ~~GIC 中断 + 定时器中断~~（v0.7 已完成）
+- ~~页表 + MMU 恒等映射~~（v0.8 已完成）
+- 下一步：MMU 之上的内存管理——物理页分配器（free_list，注意 x86 线 DMA 教训）、
+  二级页表（4KB 粒页）支持、内核堆
+- 或：shell 加内存读写命令（配合页表验证）
 - 注意：QEMU -kernel ELF 直启仍够用，UEFI/U-Boot 继续暂缓

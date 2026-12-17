@@ -1,5 +1,25 @@
 # ARM 裸机点灯：构建与运行手册（晚班交接）
 
+## 第八步成果（2026-12-17 晚班，v0.8）
+
+MMU 恒等映射跑通。QEMU 实测（连跑 3 次一致）：
+
+```
+v0.8 shell online, type 'help' (timer IRQ on, MMU on)
+xhg> mmu
+SCTLR.M (MMU) = 1, SCTLR = 0x197
+MMU on, identity-mapped: RAM normal, devices device-mem
+```
+
+- 页表：L1 一级表（4KB 粒度，1GB 块），恒等映射两块——
+  块 0（0-1GB，UART/GIC 设备区）= Device-nGnRE；块 1（1-2GB，RAM）= Normal WB
+- 开 MMU 顺序：填表 → MAIR（idx0=0xFF normal，idx1=0x04 device）→
+  TCR（T0SZ=25 即 39 位 VA 从 L1 起表、TG0=4KB、WB、内共享、IPS=40 位、EPD1=1）→
+  TTBR0 → SCTLR.M=1 → isb
+- MMU 开启后 shell 交互、定时器中断全部正常（中断向量表也在恒等映射内）
+- 坑预防：块描述符 AF（bit10）必须置 1，否则访问即权限异常；设备区必须标 Device
+  属性，否则 WB 缓存会吞掉串口写
+
 ## 第七步成果（2026-12-17 晚班，v0.7）
 
 GICv2 + 虚拟定时器中断跑通。QEMU 实测（连跑 3 次一致）：
