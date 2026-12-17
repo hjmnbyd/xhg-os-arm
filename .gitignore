@@ -1,3 +1,2 @@
-docs/.nfs000000001cbf896100b1ccef
-boot/*.o
-boot/*.elf
+*.o
+*.elf
