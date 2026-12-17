@@ -1,4 +1,4 @@
-/* XHG OS ARM — v0.5：迷你 shell（C 环境读行 + 命令解析）
+/* XHG OS ARM — v0.6：迷你 shell + uptime（通用定时器）
  * kernel_main 打印横幅后进入 shell 主循环
  * 串口收发复用 start.S 的 uart_getc / uart_puts / uart_putc（AAPCS）
  *
@@ -6,6 +6,7 @@
  *   help        — 列出命令
  *   ver         — 打印版本
  *   echo <...>  — 原样回显参数
+ *   uptime      — 开机秒数（CNTPCT_EL0 / CNTFRQ_EL0）
  *   clear       — 清屏（ANSI）
  *   其他        — 提示未知命令
  */
@@ -15,6 +16,8 @@
 extern void uart_puts(const char *s);
 extern void uart_putc(unsigned int c);
 extern unsigned int uart_getc(void);
+extern unsigned long read_cntfrq(void);
+extern unsigned long read_cntpct(void);
 extern void hang(void);
 
 static char buf[BUF_LEN];   /* 故意放 .bss，顺带验证 v0.4 的清零逻辑 */
@@ -54,12 +57,12 @@ static const char *skip_spaces(const char *s)
 
 static void cmd_help(void)
 {
-    uart_puts("commands: help, ver, echo <text>, clear\n");
+    uart_puts("commands: help, ver, echo <text>, uptime, clear\n");
 }
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.5-shell (aarch64, QEMU virt)\n");
+    uart_puts("XHG OS ARM64 v0.6-shell (aarch64, QEMU virt)\n");
 }
 
 static void cmd_echo(const char *args)
@@ -71,6 +74,36 @@ static void cmd_echo(const char *args)
 static void cmd_clear(void)
 {
     uart_puts("\x1b[2J\x1b[H");   /* ANSI：清屏 + 光标回原点 */
+}
+
+/* 无符号 64 位转十进制（aarch64 有硬件除法，无需 libgcc） */
+static void uart_putdec(unsigned long v)
+{
+    char tmp[21];
+    int i = 0;
+    if (v == 0) {
+        uart_putc('0');
+        return;
+    }
+    while (v > 0) {
+        tmp[i++] = '0' + (v % 10);
+        v /= 10;
+    }
+    while (i > 0)
+        uart_putc(tmp[--i]);
+}
+
+static void cmd_uptime(void)
+{
+    unsigned long freq = read_cntfrq();
+    unsigned long ticks = read_cntpct();
+    uart_puts("uptime: ");
+    uart_putdec(ticks / freq);
+    uart_puts("s (ticks ");
+    uart_putdec(ticks);
+    uart_puts(" @ ");
+    uart_putdec(freq);
+    uart_puts("Hz)\r\n");
 }
 
 static void exec_line(const char *line)
@@ -92,6 +125,11 @@ static void exec_line(const char *line)
     if (line[0] == 'c' && line[1] == 'l' && line[2] == 'e' && line[3] == 'a' && line[4] == 'r'
         && (line[5] == '\0' || line[5] == ' ')) {
         cmd_clear();
+        return;
+    }
+    if (line[0] == 'u' && line[1] == 'p' && line[2] == 't' && line[3] == 'i' && line[4] == 'm' && line[5] == 'e'
+        && (line[6] == '\0' || line[6] == ' ')) {
+        cmd_uptime();
         return;
     }
     if (line[0] == 'e' && line[1] == 'c' && line[2] == 'h' && line[3] == 'o'

@@ -12,6 +12,8 @@
 .global uart_putc
 .global uart_getc
 .global uart_puthex8
+.global read_cntfrq
+.global read_cntpct
 .global hang
 
 // ---- 寄存器常量 ----
@@ -76,6 +78,16 @@ clear_bss:
 hang:
     wfe
     b    hang
+
+// ---- read_cntfrq：返回 x0 = 通用定时器频率（CNTFRQ_EL0）----
+read_cntfrq:
+    mrs  x0, cntfrq_el0
+    ret
+
+// ---- read_cntpct：返回 x0 = 系统计数器当前值（CNTPCT_EL0）----
+read_cntpct:
+    mrs  x0, cntpct_el0
+    ret
 
 // ---- uart_puts：x0 = 以 0 结尾的字符串地址 ----
 uart_puts:

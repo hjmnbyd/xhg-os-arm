@@ -1,5 +1,19 @@
 # ARM 裸机点灯：构建与运行手册（晚班交接）
 
+## 第六步成果（2026-12-17 晚班，v0.6）
+
+shell 新增 `uptime` 命令，读 ARM 通用定时器。QEMU 实测：
+
+```
+xhg> uptime
+uptime: 5s (ticks 373658752 @ 62500000Hz)
+```
+
+- `read_cntfrq` / `read_cntpct`（start.S）：读 CNTFRQ_EL0 / CNTPCT_EL0，EL1 直读无异常
+- QEMU virt 计数器频率 62.5MHz；延时 6 秒喂入，报 5s，计时准确
+- `uart_putdec`（C）：64 位十进制打印，aarch64 硬件除法，无需 libgcc
+- 连跑 3 次稳定
+
 ## 第五步成果（2026-12-17 晚班，v0.5）
 
 迷你 shell 跑通。QEMU 管道喂输入实测（连跑 3 次一致）：
