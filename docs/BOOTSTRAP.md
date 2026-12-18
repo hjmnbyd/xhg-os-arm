@@ -1,5 +1,35 @@
 # ARM 裸机点灯：构建与运行手册（晚班交接）
 
+## 第九步成果（2026-12-18 晚班，v0.9）
+
+物理页分配器（free_list）+ DMA 独立划区跑通。QEMU 实测（连跑 3 次一致）：
+
+```
+v0.9 shell online, type 'help' (timer IRQ on, MMU on, PMM on)
+xhg> pmem
+RAM     : 0x0000000040000000-0x0000000048000000
+DMA pool: 0x0000000047F00000-0x0000000048000000 (separate, x86 DMA lesson)
+general : 32310/32310 pages free
+dma     : 256/256 pages free
+xhg> ptest
+ptest: pass1=32310 pass2=32310 canary=OK pool=32310/32310
+ptest dma: canary=OK pool=256/256
+```
+
+- 内存布局：QEMU virt 默认 128MB RAM（0x40000000-0x48000000）。
+  分配器从 `__stack_top` 页对齐处向上；RAM 顶部 1MB（0x47F00000-0x48000000）
+  独立划为 DMA 池——**x86 线 DMA 教训落地**：DMA 缓冲独立划区、独立 free_list，
+  通用分配器永不触碰；收包引擎默认不上电（本版无网络驱动，仅划区预留）
+- 实现：4KB 页，侵入式空闲链表（空闲页头 8 字节存 next，零元数据开销）；
+  `page_alloc` 池空返回 NULL；`page_free` 校验页对齐、池边界、
+  **双重归还（free_cnt >= total 拒绝）**
+- shell 新命令：`pmem`（布局+统计）、`palloc [dma]`、`pfree <hex> [dma]`、
+  `ptest`（全池压力测试：拿空→写金丝雀→逆序归还→再拿空→逐页校验；
+  金丝雀在页内偏移 8，与 free_list 的页头指针互不踩）
+- 坑：归还本就空闲的页会让 free 计数超过 total（首轮实测暴露 32311/32310），
+  已加双重归还保护；金丝雀不能写页头 8 字节，那里是 free_list 的 next 指针
+- ptest 的 32768 项地址暂存数组放 .bss（256KB），在分配器区域之下，无冲突
+
 ## 第八步成果（2026-12-17 晚班，v0.8）
 
 MMU 恒等映射跑通。QEMU 实测（连跑 3 次一致）：

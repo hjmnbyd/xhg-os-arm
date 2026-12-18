@@ -1,4 +1,4 @@
-/* XHG OS ARM — v0.8：MMU 恒等映射
+/* XHG OS ARM — v0.9：物理页分配器 + DMA 独立划区
  * 机型：QEMU aarch64 virt；装载点 0x40080000（-kernel ELF 直启）
  * PL011 UART 基址 0x09000000：
  *   写 DR 前查 FR.TXFF（bit5）为 0；读 DR 前查 FR.RXFE（bit4）为 0（0=有数据）
