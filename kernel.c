@@ -44,6 +44,7 @@ extern void hang(void);
 static unsigned long g_freq;
 static volatile unsigned int g_ticks;
 static void uart_putdec(unsigned long v);
+static void uart_puthex64(unsigned long v);
 
 static void gic_init(void)
 {
@@ -108,14 +109,14 @@ static const char *skip_spaces(const char *s)
 
 static void cmd_help(void)
 {
-    uart_puts("commands: help, ver, echo <text>, uptime, mmu, pmem,\r\n");
+    uart_puts("commands: help, ver, echo <text>, uptime, mmu, l2, pmem,\r\n");
     uart_puts("          palloc [dma], pfree <hex> [dma], ptest,\r\n");
     uart_puts("          kmalloc <bytes>, kfree <hex>, kheap, ktest, clear\r\n");
 }
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.10-kheap (aarch64, QEMU virt)\n");
+    uart_puts("XHG OS ARM64 v0.11-l2 (aarch64, QEMU virt)\n");
 }
 
 static void cmd_echo(const char *args)
@@ -161,10 +162,15 @@ static void cmd_uptime(void)
 
 /* ---- v0.8：MMU 恒等映射 ---- */
 
-/* L1 页表：4KB 粒度，512 项 × 1GB 块，放 .bss（v0.4 清零逻辑覆盖） */
+/* L1 页表：4KB 粒度，512 项。v0.11 起：
+ *   项 0（0-1GB，UART/GIC）= 1GB 块（Device-nGnRE）
+ *   项 1（1-2GB，RAM）    = 表描述符 → 512 张 L2 表（4KB 页全映射，v0.11）
+ * L2 表从物理页池划 512 页（2MB，向下延展），RAM 内 4KB 页恒等映射，
+ * RAM 外（0x48000000-0x80000000）留无效项，越界访问即触发翻译中止。 */
 static unsigned long l1_table[512] __attribute__((aligned(4096)));
 
 #define DESC_BLOCK   0x1UL          /* [1:0]=01 block */
+#define DESC_TABLE   0x3UL          /* [1:0]=11 page / L1 表描述符用 01，见下 */
 #define DESC_AF      (1UL << 10)   /* Access flag 必须置 1 */
 #define DESC_SH_ISH  (3UL << 8)    /* Inner shareable */
 #define ATTR_NORMAL  0UL           /* MAIR idx0 = Normal WB */
@@ -175,11 +181,21 @@ static unsigned long make_block(unsigned long pa_base, unsigned long attr_idx)
     return pa_base | DESC_AF | DESC_SH_ISH | (attr_idx << 2) | DESC_BLOCK;
 }
 
+/* v0.11：L2 页描述符（4KB 页，[1:0]=11） */
+static unsigned long make_page(unsigned long pa, unsigned long attr_idx)
+{
+    return pa | DESC_AF | DESC_SH_ISH | (attr_idx << 2) | 0x3UL;
+}
+
+static unsigned long *l2_table;   /* L2 表（v0.11，构建在 PMM 之后） */
+
 static void mmu_init(void)
 {
-    /* 恒等映射：块 0 = 设备区（UART/GIC），块 1 = RAM（0x40000000 起） */
+    /* 恒等映射：块 0 = 设备区（UART/GIC）1GB 块；
+     * 块 1 = RAM 区，v0.11 起改表描述符指向 L2 组（4KB 页粒度） */
     l1_table[0] = make_block(0x00000000UL, ATTR_DEVICE);
-    l1_table[1] = make_block(0x40000000UL, ATTR_NORMAL);
+    /* 阶段 1 表描述符 [1:0]=11（01 是块描述符；阶段 2 表描述符才是 01） */
+    l1_table[1] = ((unsigned long)l2_table & ~0xFFFUL) | 0x3UL;
 
     unsigned long mair = (0xFFUL << 0)    /* idx0: Normal, inner+outer WB */
                        | (0x04UL << 8);   /* idx1: Device-nGnRE */
@@ -277,6 +293,95 @@ static void pmm_init(void)
                               & ~(PAGE_SIZE - 1);
     pool_init(gen_start, DMA_POOL_BASE, &gen_head, &gen_total, &gen_free_cnt);
     pool_init(DMA_POOL_BASE, RAM_END, &dma_head, &dma_total, &dma_free_cnt);
+}
+
+/* ---- v0.11：二级页表（4KB 粒页）----
+ * 4KB 页需要三级走表：L1(1GB 表项) → L2(512×2MB 表项) → L3(512×4KB 页)。
+ * 表内存共 513 页（1 页 L2 + 512 页 L3，约 2MB）自通用池划取
+ * （向下延展 + 连续性校验）。RAM 内 4KB 页恒等映射（Normal WB），
+ * RAM 外 L2 项留无效。内核从此跑在页粒度映射上——shell/中断/压测
+ * 全链路不变即为走表正确性的最强验证。 */
+
+#define L3_GROUP_PAGES  512UL
+#define L2_TOTAL_PAGES  (L3_GROUP_PAGES + 1UL)
+
+static unsigned long *l2_table;   /* L2：512 项，每项管 2MB */
+static unsigned long *l3_base;    /* L3 组：512 张表，每张 512 个 4KB 页项 */
+
+static int l2_tables_build(void)
+{
+    unsigned long top = 0, prev = 0, got = 0;
+    for (unsigned long i = 0; i < L2_TOTAL_PAGES; i++) {
+        void *p = page_alloc(&gen_head, &gen_free_cnt);
+        if (p == 0)
+            return -1;
+        unsigned long pa = (unsigned long)p;
+        if (got > 0 && pa != prev - PAGE_SIZE)
+            return -2;            /* 不连续，拒绝建表 */
+        prev = pa;
+        if (got == 0)
+            top = pa;
+        got += PAGE_SIZE;
+    }
+    l2_table = (unsigned long *)top;                    /* 最高页 = L2 */
+    l3_base = (unsigned long *)(top + PAGE_SIZE - got); /* 其下 512 页 = L3 组 */
+
+    for (unsigned long r = 0; r < 512; r++) {
+        unsigned long region = 0x40000000UL + r * (512UL * PAGE_SIZE);
+        if (region >= RAM_END) {
+            l2_table[r] = 0;      /* RAM 外无效，越界访问即翻译中止 */
+            continue;
+        }
+        l2_table[r] = ((unsigned long)(l3_base + r * 512) & ~0xFFFUL) | 0x3UL;
+        unsigned long *t = l3_base + r * 512;
+        for (unsigned long e = 0; e < 512; e++)
+            t[e] = make_page(region + e * PAGE_SIZE, ATTR_NORMAL);
+    }
+    return 0;
+}
+
+static void cmd_l2(void)
+{
+    uart_puts("L1[1] (table desc) = 0x");
+    uart_puthex64(l1_table[1]);
+    uart_puts("\r\nL2 table           = 0x");
+    uart_puthex64((unsigned long)l2_table);
+    uart_puts("\r\nL3 group base      = 0x");
+    uart_puthex64((unsigned long)l3_base);
+    uart_puts("\r\n");
+    /* 抽查三个代表 VA：内核、堆区、RAM 外 */
+    static const unsigned long vas[3]
+        = { 0x40080000UL, 0x47D00000UL, 0x48001000UL };
+    static const char *names[3] = { "kernel", "kheap ", "beyond" };
+    for (int i = 0; i < 3; i++) {
+        unsigned long va = vas[i];
+        unsigned long r = (va - 0x40000000UL) >> 21;
+        unsigned long e = (va >> 12) & 0x1FF;
+        unsigned long l2d = l2_table[r];
+        uart_puts("  ");
+        uart_puts(names[i]);
+        uart_puts(" 0x");
+        uart_puthex64(va);
+        uart_puts(" L2[");
+        uart_putdec(r);
+        uart_puts("]=0x");
+        uart_puthex64(l2d);
+        if (!l2d) {
+            uart_puts(" (invalid)\r\n");
+            continue;
+        }
+        unsigned long l3d = *(unsigned long *)((l2d & ~0xFFFUL) + e * 8);
+        uart_puts(" L3[e]=0x");
+        uart_puthex64(l3d);
+        if (l3d) {
+            uart_puts(" PA=0x");
+            uart_puthex64(l3d & ~0xFFFUL);
+            uart_puts("\r\n");
+        } else {
+            uart_puts(" (invalid)\r\n");
+        }
+    }
+    uart_puts("walk: TTBR0->L1->L2->L3(4KB page), kernel runs on it now\r\n");
 }
 
 /* 64 位十六进制打印（v0.9 shell 验证用） */
@@ -817,6 +922,11 @@ static void exec_line(const char *line)
         cmd_mmu();
         return;
     }
+    if (line[0] == 'l' && line[1] == '2'
+        && (line[2] == '\0' || line[2] == ' ')) {
+        cmd_l2();
+        return;
+    }
     if (line[0] == 'p' && line[1] == 'm' && line[2] == 'e' && line[3] == 'm'
         && (line[4] == '\0' || line[4] == ' ')) {
         cmd_pmem();
@@ -881,15 +991,22 @@ void kernel_main(void)
     write_cntv_ctl(1);            /* 使能虚拟定时器 */
     __asm__ volatile("msr daifclr, #2" ::: "memory");  /* 开 IRQ */
 
-    /* v0.8：恒等映射下开 MMU（内核继续跑在 0x40080000） */
-    mmu_init();
-
-    /* v0.9：物理页分配器——通用池 + DMA 独立池（x86 线教训落地） */
+    /* v0.9：物理页分配器——通用池 + DMA 独立池（x86 线教训落地）。
+     * v0.11 起先于 MMU：L2 表组要从页池划内存。 */
     pmm_init();
+
+    /* v0.11：二级页表——先划 L2 表组（512 页），再把 RAM 块降为 4KB 页粒度 */
+    if (l2_tables_build() != 0) {
+        uart_puts("l2: table build failed, cannot continue\r\n");
+        hang();
+    }
+
+    /* v0.8/v0.11：恒等映射下开 MMU（RAM 走 L2 4KB 页，内核跑在页粒度映射上） */
+    mmu_init();
 
     /* v0.10：内核堆——从通用池划 2MB，kmalloc/kfree 就位 */
     kheap_init();
-    uart_puts("v0.10 shell online, type 'help' (timer IRQ on, MMU on, PMM on, kheap on)\n");
+    uart_puts("v0.11 shell online, type 'help' (timer IRQ on, MMU on, PMM on, kheap on, L2 4KB on)\n");
 
     for (;;) {
         uart_puts("xhg> ");
