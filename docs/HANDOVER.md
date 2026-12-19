@@ -136,6 +136,45 @@ v0.9 当班未推送，本班已补推并挂 Release。
   3. slab 分配器（内核堆之上的通用对象池，配合 ktest 风格压测）
 - 注意：QEMU -kernel ELF 直启仍够用，UEFI/U-Boot 继续暂缓
 
+## 12-19 晚班追加：v0.15 内核高地址映射（已发版）
+
+### 产出
+- **地址空间分裂落地**：`.text.boot` 留在 PA 0x40080000（QEMU -kernel ELF 直启入口，
+  MMU 关下运行：清 BSS → 填 boot_l1 → TTBR0=TTBR1=boot_l1 → TCR/MAIR → SCTLR.M →
+  SP 切高 VA → `ldr =kernel_main; br` 跳高地址）；内核主体链接在
+  **VMA = 0xFFFFFF8000000000 + LMA**（TTBR1 范围，T1SZ=25）。
+- **boot_l1 一张表两家共用**：[0]=设备 1GB 块、[1]=RAM 1GB 块（TTBR0 恒等保底）、
+  [0x201]=0x40000701（TTBR1 高 VA → PA 0x40000000 基）。TTBR0 走完 mmu_init 后
+  换成 l1_table+L2/L3 细粒度恒等表，TTBR1 永远是 boot_l1。
+- **link.ld 关键手法**：每段 LMA 先 `ALIGN(.,0x800)`（本映像最大输入对齐，vectors
+  的 VBAR 要求 0x800），再令 `. = 0xFFFFFF8000000000 + __lma_cur` 定 VMA——
+  两侧同步对齐后 ld 不再插入错位填充，**恒有 PA = VMA − 0xFFFFFF8000000000**，
+  start.S/kernel.c 减基准即得 PA。`.got/.eh_frame` 必须收进 .data，否则 LMA 打架。
+- kernel.c：`KERNEL_VA_BASE` 基准 + `STACK_TOP_PA` 宏（7 处 __stack_top 物理换算
+  全部改走减基准）；mmu_init 的 TCR 改双范围（T1SZ=25<<16，去 EPD1）；VBAR 改由
+  kernel_main 装载（vectors 高 VA 走 TTBR1）；新增 `hva` 命令打印布局。
+- 实测：ver/hva/user/rotest/ktest 全通过，连跑 3 次 diff 一致。
+
+### v0.15 新踩坑（重要）
+1. **1GB 块映射的硬约束**：块基址必须 1GB 对齐，且 VMA 与 PA 必须模 1GB 同余。
+   原方案 0xFFFFFF8000800000→0x40080000 两条都不满足（0x3F800701 的 bits[31:30]=00
+   实际映射到 PA 0 设备区！），推翻重来改成 VMA=HIGH_BASE+LMA。
+2. **ld 会按输出段对齐推 VMA**：vectors 的 .balign 0x800 把 .text 对齐抬到 0x800，
+   VMA 被推 0x728 而 LMA 不动，恒等关系即破。对策=两侧同对齐（见上）。
+3. **TTBR0 必须装物理地址**：l1_table 在 .bss 是高 VA，`mmu_enable(...,l1_table)`
+   直接把高 VA 装进 TTBR0 → 走表读垃圾 → UART/RAM 全翻译中止（DFSC=0x06 L2 翻译
+   错、FAR=0x09000018 无限循环）。装入前减 KERNEL_VA_BASE。
+4. **GNU as 不认 .equ 反斜杠续行**（"found '\', expected: ')'"），长表达式写一行。
+5. **PMM/堆以 PA 当指针**在双范围下依然成立：PA 值经 TTBR0 恒等映射访问，不用改；
+   但任何"符号地址→PA"的换算一律减 KERNEL_VA_BASE，别混用。
+
+### 下一班建议（更新）
+1. **slab 分配器**（内核堆之上的通用对象池，ktest 风格压测）
+2. **进程地址空间**：高 VA 内核已就位，给用户进程造独立 TTBR0 页表集 +
+   切换；v0.14 的 user_launch/SVC 骨架直接复用，copy 用户页时注意内核侧
+   访问用户页走 TTBR0 恒等（PA 即 VA）的现状。
+3. 内核符号经 TTBR1 的自省命令（如 ps/映射图）可基于 hva 扩展。
+
 ## 12-19 晚班追加：v0.14 EL0 用户态试验（已发版）
 
 ### 产出
