@@ -111,12 +111,13 @@ static void cmd_help(void)
 {
     uart_puts("commands: help, ver, echo <text>, uptime, mmu, l2, pmem,\r\n");
     uart_puts("          palloc [dma], pfree <hex> [dma], ptest,\r\n");
-    uart_puts("          kmalloc <bytes>, kfree <hex>, kheap, ktest, clear\r\n");
+    uart_puts("          kmalloc <bytes>, kfree <hex>, kheap, ktest,\r\n");
+    uart_puts("          peek <hex>, poke <hex> <hex>, clear\r\n");
 }
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.11-l2 (aarch64, QEMU virt)\n");
+    uart_puts("XHG OS ARM64 v0.12-peek (aarch64, QEMU virt)\n");
 }
 
 static void cmd_echo(const char *args)
@@ -891,6 +892,52 @@ done:
     return;
 }
 
+/* ---- v0.12：shell 内存读写（peek/poke）----
+ * peek <hex>：读 8 字节并回显（限已映射区间 0-0x48000000，越界拒绝防中止风暴）；
+ * poke <hex> <hex>：写 8 字节（限 RAM 0x40000000-0x48000000 且 8 对齐，
+ *   设备区拒绝写——防误伤 UART/GIC）。配合页表与分配器做定点验证。 */
+
+static void cmd_peek(const char *args)
+{
+    const char *end;
+    unsigned long addr = parse_hex(args, &end);
+    if (end == skip_spaces(args)) {
+        uart_puts("usage: peek <hex>\r\n");
+        return;
+    }
+    if (addr >= 0x48000000UL || (addr & 7)) {
+        uart_puts("peek: unmapped or misaligned (0-0x48000000 only)\r\n");
+        return;
+    }
+    uart_puts("peek 0x");
+    uart_puthex64(addr);
+    uart_puts(" = 0x");
+    uart_puthex64(*(unsigned long *)addr);
+    uart_puts("\r\n");
+}
+
+static void cmd_poke(const char *args)
+{
+    const char *end;
+    unsigned long addr = parse_hex(args, &end);
+    end = skip_spaces(end);
+    unsigned long val = parse_hex(end, &end);
+    if (end == skip_spaces(args) || *end != '\0') {
+        uart_puts("usage: poke <hex addr> <hex val>\r\n");
+        return;
+    }
+    if (addr < RAM_BASE || addr >= RAM_END || (addr & 7)) {
+        uart_puts("poke: RAM only (0x40000000-0x48000000, 8-aligned)\r\n");
+        return;
+    }
+    *(unsigned long *)addr = val;
+    uart_puts("poke 0x");
+    uart_puthex64(addr);
+    uart_puts(" <- 0x");
+    uart_puthex64(val);
+    uart_puts(" ok\r\n");
+}
+
 static void exec_line(const char *line)
 {
     line = skip_spaces(line);
@@ -970,6 +1017,16 @@ static void exec_line(const char *line)
         cmd_kfree(line + 5);
         return;
     }
+    if (line[0] == 'p' && line[1] == 'e' && line[2] == 'e' && line[3] == 'k'
+        && (line[4] == '\0' || line[4] == ' ')) {
+        cmd_peek(line + 4);
+        return;
+    }
+    if (line[0] == 'p' && line[1] == 'o' && line[2] == 'k' && line[3] == 'e'
+        && (line[4] == '\0' || line[4] == ' ')) {
+        cmd_poke(line + 4);
+        return;
+    }
     if (line[0] == 'e' && line[1] == 'c' && line[2] == 'h' && line[3] == 'o'
         && (line[4] == '\0' || line[4] == ' ')) {
         cmd_echo(skip_spaces(line + 4));
@@ -1006,7 +1063,7 @@ void kernel_main(void)
 
     /* v0.10：内核堆——从通用池划 2MB，kmalloc/kfree 就位 */
     kheap_init();
-    uart_puts("v0.11 shell online, type 'help' (timer IRQ on, MMU on, PMM on, kheap on, L2 4KB on)\n");
+    uart_puts("v0.12 shell online, type 'help' (IRQ/MMU/PMM/kheap/L2 4KB/peek on)\n");
 
     for (;;) {
         uart_puts("xhg> ");
