@@ -1,4 +1,4 @@
-/* XHG OS ARM — v0.9：物理页分配器 + DMA 独立划区
+/* XHG OS ARM — v0.13：同步异常恢复（数据中止裁决）+ 只读页保护
  * 机型：QEMU aarch64 virt；装载点 0x40080000（-kernel ELF 直启）
  * PL011 UART 基址 0x09000000：
  *   写 DR 前查 FR.TXFF（bit5）为 0；读 DR 前查 FR.RXFE（bit4）为 0（0=有数据）
@@ -50,12 +50,10 @@ _start:
     msr  vbar_el1, x27
     isb
 
-    // ---- 4. 验证：故意执行未定义指令，验证向量表接得住 ----
-    .word 0xFFFFFFFF          // 未定义指令 → 走 vector_el1_sync_undef
-
-    ldr  x0, =msg_fail
-    bl   uart_puts
-    bl   hang
+    // ---- 4. 直接清 .bss 进内核（v0.13 起同步异常走 sync_entry 恢复路径）----
+    ldr  x0, =__bss_start
+    ldr  x1, =__bss_end
+    b    clear_bss
 
 // ---- 异常处理路径：从向量表跳回来 ----
 exc_taken:
@@ -162,6 +160,23 @@ read_cntv_ctl:
     eret
 .endm
 
+// ---- 同步异常入口（v0.13）：保存现场 → C 裁决 → 跳过故障指令 eret ----
+// C 裁决器 sync_handler(esr, far) 返回 x0：0=跳过 ELR+4 恢复，非 0=panic
+sync_entry:
+    IRQ_SAVE
+    mrs  x0, esr_el1
+    mrs  x1, far_el1
+    bl   sync_handler
+    cbnz x0, sync_panic
+    ldr  x22, [sp, #256]      // 帧内 ELR += 4（跳过故障指令）
+    add  x22, x22, #4
+    str  x22, [sp, #256]
+    IRQ_RESTORE
+sync_panic:
+    ldr  x0, =msg_panic
+    bl   uart_puts
+    bl   hang
+
 // ---- IRQ 入口：保存现场 → C 处理器 → 恢复现场 → eret ----
 irq_entry:
     IRQ_SAVE
@@ -257,10 +272,8 @@ hn_wait:
 // ---- 异常向量表：EL1 全套 16 项，每项 0x80 字节 ----
 .macro VEC offset, kind
     .balign 0x80
-    .if \kind == 0      // sync
-    mov  x25, #\offset
-    mrs  x26, esr_el1
-    b    exc_taken
+    .if \kind == 0      // sync（v0.13：恢复路径，C 裁决跳过或 panic）
+    b    sync_entry
     .elseif \kind == 1  // irq：完整上下文保存/恢复，eret 返回
     b    irq_entry
     .elseif \kind == 2  // fiq
@@ -301,4 +314,6 @@ msg_exc:     .ascii "EXC taken, EC="
 msg_nl:      .ascii "\n"
              .byte 0
 msg_fail:    .ascii "FAIL: kernel_main returned!\n"
+             .byte 0
+msg_panic:   .ascii "\nSYNC PANIC: unrecoverable exception, halting\n"
              .byte 0

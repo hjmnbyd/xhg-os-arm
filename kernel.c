@@ -1,4 +1,4 @@
-/* XHG OS ARM — v0.10：内核堆（kmalloc/kfree，首次适应 + 边界标记合并）
+/* XHG OS ARM — v0.13：同步异常恢复 + 只读页保护（内核堆/页表/内存命令沿用）
  * kernel_main：GIC + 定时器初始化 → 页表 → 开 MMU → 页分配器 → 内核堆 → shell 主循环
  * IRQ 由 start.S 的 irq_entry 保存现场后调进 irq_handler
  *
@@ -112,12 +112,12 @@ static void cmd_help(void)
     uart_puts("commands: help, ver, echo <text>, uptime, mmu, l2, pmem,\r\n");
     uart_puts("          palloc [dma], pfree <hex> [dma], ptest,\r\n");
     uart_puts("          kmalloc <bytes>, kfree <hex>, kheap, ktest,\r\n");
-    uart_puts("          peek <hex>, poke <hex> <hex>, clear\r\n");
+    uart_puts("          peek <hex>, poke <hex> <hex>, rotest, clear\r\n");
 }
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.12-peek (aarch64, QEMU virt)\n");
+    uart_puts("XHG OS ARM64 v0.13-ro (aarch64, QEMU virt)\n");
 }
 
 static void cmd_echo(const char *args)
@@ -938,6 +938,93 @@ static void cmd_poke(const char *args)
     uart_puts(" ok\r\n");
 }
 
+/* ---- v0.13：同步异常恢复 + 只读页保护 ----
+ * sync_handler 由 start.S 的 sync_entry 调用（完整现场已保存）：
+ * 返回 0 = 跳过故障指令继续跑，非 0 = panic 停机。
+ * 目前只接宽数据中止的权限错误（RO 页写入）；其余一律 panic。 */
+
+unsigned long g_ro_faults;
+
+unsigned long sync_handler(unsigned long esr, unsigned long far)
+{
+    unsigned long ec = (esr >> 26) & 0x3FUL;
+    unsigned long dfsc = esr & 0x3FUL;
+
+    uart_puts("\n[sync] EC=0x");
+    uart_puthex64(ec);
+    uart_puts(" DFSC=0x");
+    uart_puthex64(dfsc);
+    uart_puts(" FAR=0x");
+    uart_puthex64(far);
+    uart_puts("\r\n");
+
+    if (ec == 0x25 && (dfsc & 0x3C) == 0x0C) {
+        /* 数据中止 + 权限错误：RO 页写入，接住并跳过 */
+        g_ro_faults++;
+        uart_puts("[sync] permission fault caught, skipping instruction\r\n");
+        return 0;
+    }
+    uart_puts("[sync] unrecoverable, panicking\r\n");
+    return 1;
+}
+
+static void tlb_flush(void)
+{
+    __asm__ volatile("dsb ish\ntlbi vmalle1\nisb" ::: "memory");
+}
+
+/* rotest：palloc 一页 → L3 项改 EL1 只读 → 写它（应被接住）→
+ * 验证写入未生效 → 恢复可写 → 再写（应成功）→ 归还。 */
+static void cmd_rotest(void)
+{
+    void *p = page_alloc(&gen_head, &gen_free_cnt);
+    if (p == 0) {
+        uart_puts("rotest: palloc failed\r\n");
+        return;
+    }
+    unsigned long va = (unsigned long)p;
+    unsigned long r = (va - 0x40000000UL) >> 21;
+    unsigned long e = (va >> 12) & 0x1FF;
+    unsigned long *desc = l3_base + r * 512 + e;
+
+    uart_puts("rotest: page 0x");
+    uart_puthex64(va);
+    uart_puts(" desc 0x");
+    uart_puthex64(*desc);
+    uart_puts("\r\n");
+
+    unsigned long before = *(unsigned long *)p;
+    *desc |= (1UL << 7);          /* AP[2]=1：EL1 只读 */
+    tlb_flush();
+
+    *(unsigned long *)p = 0x1234; /* 应触发权限中止并被 sync_handler 接住 */
+
+    unsigned long got = *(unsigned long *)p;
+    uart_puts("rotest: write blocked, value still 0x");
+    uart_puthex64(got);
+    uart_puts("\r\n");
+
+    *desc &= ~(1UL << 7);         /* 恢复可写 */
+    tlb_flush();
+    *(unsigned long *)p = 0x1234;
+    unsigned long after = *(unsigned long *)p;
+
+    uart_puts("rotest: after restore value 0x");
+    uart_puthex64(after);
+    uart_puts(" faults=");
+    uart_putdec(g_ro_faults);
+    if (got != 0x1234 && after == 0x1234 && g_ro_faults == 1
+        && got == before)
+        uart_puts("  ALL OK\r\n");
+    else
+        uart_puts("  CHECK FAIL\r\n");
+
+    page_free(&gen_head, p, &gen_free_cnt, &gen_total,
+              ((unsigned long)&__stack_top + PAGE_SIZE - 1)
+                  & ~(PAGE_SIZE - 1),
+              DMA_POOL_BASE);
+}
+
 static void exec_line(const char *line)
 {
     line = skip_spaces(line);
@@ -1017,6 +1104,12 @@ static void exec_line(const char *line)
         cmd_kfree(line + 5);
         return;
     }
+    if (line[0] == 'r' && line[1] == 'o' && line[2] == 't' && line[3] == 'e'
+        && line[4] == 's' && line[5] == 't'
+        && (line[6] == '\0' || line[6] == ' ')) {
+        cmd_rotest();
+        return;
+    }
     if (line[0] == 'p' && line[1] == 'e' && line[2] == 'e' && line[3] == 'k'
         && (line[4] == '\0' || line[4] == ' ')) {
         cmd_peek(line + 4);
@@ -1063,7 +1156,7 @@ void kernel_main(void)
 
     /* v0.10：内核堆——从通用池划 2MB，kmalloc/kfree 就位 */
     kheap_init();
-    uart_puts("v0.12 shell online, type 'help' (IRQ/MMU/PMM/kheap/L2 4KB/peek on)\n");
+    uart_puts("v0.13 shell online, type 'help' (IRQ/MMU/L2 4KB/PMM/kheap/peek/sync-recovery on)\n");
 
     for (;;) {
         uart_puts("xhg> ");
