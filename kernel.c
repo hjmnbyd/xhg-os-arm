@@ -29,6 +29,15 @@ extern unsigned long read_cntv_ctl(void);
 extern void mmu_enable(unsigned long mair, unsigned long tcr, unsigned long ttbr0);
 extern unsigned long read_sctlr(void);
 extern void hang(void);
+extern void user_launch(unsigned long entry, unsigned long sp);
+extern char user_code[];
+extern char user_code_end[];
+
+/* v0.14：用户态系统调用号 */
+#define SYS_PRINT  0UL
+#define SYS_EXIT   1UL
+static volatile unsigned long g_user_exit_target;
+static volatile unsigned long g_user_exit_code;
 
 /* ---- GICv2（QEMU virt：GICD 0x08000000，GICC 0x08010000）---- */
 #define GICD_CTLR    (*(volatile unsigned int *)0x08000000)
@@ -112,12 +121,13 @@ static void cmd_help(void)
     uart_puts("commands: help, ver, echo <text>, uptime, mmu, l2, pmem,\r\n");
     uart_puts("          palloc [dma], pfree <hex> [dma], ptest,\r\n");
     uart_puts("          kmalloc <bytes>, kfree <hex>, kheap, ktest,\r\n");
-    uart_puts("          peek <hex>, poke <hex> <hex>, rotest, clear\r\n");
+    uart_puts("          peek <hex>, poke <hex> <hex>, rotest, user,\r\n");
+    uart_puts("          clear\r\n");
 }
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.13-ro (aarch64, QEMU virt)\n");
+    uart_puts("XHG OS ARM64 v0.14-user (aarch64, QEMU virt)\n");
 }
 
 static void cmd_echo(const char *args)
@@ -945,10 +955,38 @@ static void cmd_poke(const char *args)
 
 unsigned long g_ro_faults;
 
-unsigned long sync_handler(unsigned long esr, unsigned long far)
+/* 帧布局与 start.S 的 IRQ_SAVE 一致：x0-x30(0-240) + 空洞(248) + ELR(256) + SPSR(264) */
+struct exc_frame {
+    unsigned long x[31];      /* x0-x30，偏移 0-240 */
+    unsigned long pad;        /* 248：IRQ_SAVE 帧的空洞，占位对齐 */
+    unsigned long elr;        /* 256 */
+    unsigned long spsr;       /* 264 */
+};
+
+unsigned long sync_handler(unsigned long esr, unsigned long far,
+                           unsigned long frame_arg)
 {
+    struct exc_frame *f = (struct exc_frame *)frame_arg;
     unsigned long ec = (esr >> 26) & 0x3FUL;
     unsigned long dfsc = esr & 0x3FUL;
+
+    if (ec == 0x15) {
+        /* SVC from AArch64：用户态系统调用（v0.14） */
+        if (f->x[0] == SYS_PRINT) {
+            uart_puts("[user] ");
+            uart_puts((const char *)f->x[1]);
+            f->x[0] = 0;
+        } else if (f->x[0] == SYS_EXIT) {
+            g_user_exit_code = f->x[1];
+            f->elr = g_user_exit_target;   /* 直接回内核落点，不跳过 */
+            unsigned long daif;
+            __asm__ volatile("mrs %0, daif" : "=r"(daif));
+            f->spsr = 0x5UL | ((daif & 0xFUL) << 6);  /* EL1h + SPx */
+        } else {
+            f->x[0] = 0xFFFFFFFFUL;        /* 未知调用号 */
+        }
+        return 0;
+    }
 
     uart_puts("\n[sync] EC=0x");
     uart_puthex64(ec);
@@ -962,6 +1000,7 @@ unsigned long sync_handler(unsigned long esr, unsigned long far)
         /* 数据中止 + 权限错误：RO 页写入，接住并跳过 */
         g_ro_faults++;
         uart_puts("[sync] permission fault caught, skipping instruction\r\n");
+        f->elr += 4;
         return 0;
     }
     uart_puts("[sync] unrecoverable, panicking\r\n");
@@ -1020,6 +1059,53 @@ static void cmd_rotest(void)
         uart_puts("  CHECK FAIL\r\n");
 
     page_free(&gen_head, p, &gen_free_cnt, &gen_total,
+              ((unsigned long)&__stack_top + PAGE_SIZE - 1)
+                  & ~(PAGE_SIZE - 1),
+              DMA_POOL_BASE);
+}
+
+/* v0.14：EL0 用户态试验——拷贝用户代码到独立页，AP 放开 EL0，
+ * eret 降级执行；SVC 进内核打印/退出，回内核后恢复页权限并归还。 */
+static void cmd_user(void)
+{
+    void *code = page_alloc(&gen_head, &gen_free_cnt);
+    void *stk = page_alloc(&gen_head, &gen_free_cnt);
+    if (code == 0 || stk == 0) {
+        uart_puts("user: palloc failed\r\n");
+        return;
+    }
+    unsigned long cva = (unsigned long)code;
+    unsigned long r = (cva - 0x40000000UL) >> 21;
+    unsigned long e = (cva >> 12) & 0x1FF;
+    unsigned long *desc = l3_base + r * 512 + e;
+
+    unsigned long len = (unsigned long)(user_code_end - user_code);
+    for (unsigned long i = 0; i < len; i++)
+        ((unsigned char *)code)[i] = ((unsigned char *)user_code)[i];
+
+    *desc |= (1UL << 6);          /* AP[2:1]=01：EL0 可读写 */
+    tlb_flush();
+
+    uart_puts("user: launch at 0x");
+    uart_puthex64(cva);
+    uart_puts(" (");
+    uart_putdec(len);
+    uart_puts(" bytes)\r\n");
+
+    g_user_exit_target = (unsigned long)&&resume;
+    user_launch(cva, (unsigned long)stk + PAGE_SIZE);
+resume:
+    uart_puts("user: exited code=");
+    uart_putdec(g_user_exit_code);
+    uart_puts(", back in kernel\r\n");
+
+    *desc &= ~(1UL << 6);         /* 恢复 EL1 专属，再归还 */
+    tlb_flush();
+    page_free(&gen_head, code, &gen_free_cnt, &gen_total,
+              ((unsigned long)&__stack_top + PAGE_SIZE - 1)
+                  & ~(PAGE_SIZE - 1),
+              DMA_POOL_BASE);
+    page_free(&gen_head, stk, &gen_free_cnt, &gen_total,
               ((unsigned long)&__stack_top + PAGE_SIZE - 1)
                   & ~(PAGE_SIZE - 1),
               DMA_POOL_BASE);
@@ -1104,6 +1190,11 @@ static void exec_line(const char *line)
         cmd_kfree(line + 5);
         return;
     }
+    if (line[0] == 'u' && line[1] == 's' && line[2] == 'e' && line[3] == 'r'
+        && (line[4] == '\0' || line[4] == ' ')) {
+        cmd_user();
+        return;
+    }
     if (line[0] == 'r' && line[1] == 'o' && line[2] == 't' && line[3] == 'e'
         && line[4] == 's' && line[5] == 't'
         && (line[6] == '\0' || line[6] == ' ')) {
@@ -1156,7 +1247,7 @@ void kernel_main(void)
 
     /* v0.10：内核堆——从通用池划 2MB，kmalloc/kfree 就位 */
     kheap_init();
-    uart_puts("v0.13 shell online, type 'help' (IRQ/MMU/L2 4KB/PMM/kheap/peek/sync-recovery on)\n");
+    uart_puts("v0.14 shell online, type 'help' (IRQ/MMU/L2/PMM/kheap/peek/sync/user on)\n");
 
     for (;;) {
         uart_puts("xhg> ");

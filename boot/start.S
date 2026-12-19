@@ -160,17 +160,15 @@ read_cntv_ctl:
     eret
 .endm
 
-// ---- 同步异常入口（v0.13）：保存现场 → C 裁决 → 跳过故障指令 eret ----
-// C 裁决器 sync_handler(esr, far) 返回 x0：0=跳过 ELR+4 恢复，非 0=panic
+// ---- 同步异常入口（v0.13/v0.14）：保存现场 → C 裁决 → eret ----
+// sync_handler(esr, far, frame) 返回 x0：0=继续（ELR/SPSR 由 C 按需改），非 0=panic
 sync_entry:
     IRQ_SAVE
     mrs  x0, esr_el1
     mrs  x1, far_el1
+    mov  x2, sp               // 帧指针：C 可改帧内 ELR/SPSR/寄存器
     bl   sync_handler
     cbnz x0, sync_panic
-    ldr  x22, [sp, #256]      // 帧内 ELR += 4（跳过故障指令）
-    add  x22, x22, #4
-    str  x22, [sp, #256]
     IRQ_RESTORE
 sync_panic:
     ldr  x0, =msg_panic
@@ -183,8 +181,40 @@ irq_entry:
     bl   irq_handler
     IRQ_RESTORE
 
+// ---- user_launch（v0.14）：x0=用户入口, x1=SP_EL0 → eret 降到 EL0t ----
+.global user_launch
+user_launch:
+    mrs  x2, daif
+    ubfx x2, x2, #6, #4       // 保留当前 DAIF 掩码
+    lsl  x2, x2, #6           // M[3:0]=0000：EL0t，SP 用 SP_EL0
+    msr  sp_el0, x1
+    msr  elr_el1, x0
+    msr  spsr_el1, x2
+    eret
+
+// ---- 用户代码（v0.14）：拷到独立页以 EL0 跑；x0=系统调用号, x1=参数 ----
+// 注意：整块（含 user_msg）被原样拷贝，字符串必须用 adr 位置无关取址；
+// 不能用 ldr =user_msg——字面量池留在内核 .text，拷贝页超出 ±1MB 重定址范围
+.global user_code
+.global user_code_end
+user_code:
+    mov  x0, #0               // SYS_print
+    adr  x1, user_msg
+    svc  #0
+    mov  x0, #1               // SYS_exit
+    mov  x1, #42
+    svc  #1
+    brk  #0                   // 不应回到这里
+user_msg:
+    .ascii "hello from EL0!\n"
+    .byte 0
+user_code_end:
+
+.ltorg                     // v0.14：就地倾倒字面量池，避免落进向量表尾部填充区
+
 // ---- mmu_enable：x0=MAIR, x1=TCR, x2=TTBR0，装表后置 SCTLR.M 开 MMU ----
 // 调用前页表必须已填好且恒等映射当前 PC 所在区域
+.align 2                   // v0.14：前面是字符串数据，标签必须拉回 4 字节对齐
 mmu_enable:
     msr  mair_el1, x0
     msr  tcr_el1, x1

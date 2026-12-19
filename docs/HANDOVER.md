@@ -135,3 +135,46 @@ v0.9 当班未推送，本班已补推并挂 Release。
   2. 内核高地址映射（内核搬 0xFFFFFF8000800000 一类高 VA，为进程地址空间腾地方）
   3. slab 分配器（内核堆之上的通用对象池，配合 ktest 风格压测）
 - 注意：QEMU -kernel ELF 直启仍够用，UEFI/U-Boot 继续暂缓
+
+## 12-19 晚班追加：v0.14 EL0 用户态试验（已发版）
+
+### 产出
+- `user_launch`（start.S）：eret 降到 **EL0t**（SPSR.M=0，SP=SP_EL0），x0=入口/x1=栈顶。
+- `user_code`/`user_msg`（start.S）：45 字节位置无关代码块，运行时逐字节拷到独立页；
+  SVC #0=打印、SVC #1=退出（退出码走 g_user_exit_code）。
+- `cmd_user`（kernel.c）：palloc 两页（代码+栈）→ 拷贝 → L3 描述符置 bit6（AP[2:1]=01，
+  EL0 可读写）→ tlb_flush → user_launch → 回内核后恢复描述符并 pfree。
+- `sync_handler` 接 EC=0x15（SVC）分发 SYS_PRINT/SYS_EXIT；SYS_EXIT 改帧内 ELR/SPSR
+  直接回内核落点。
+- 实测：`[user] hello from EL0!` → `user: exited code=42, back in kernel`，全套回归
+  （ver/user/rotest/ktest/l2/kheap/peek）三连跑 diff 一致。
+
+### 本班新踩坑（重要，后来者必读）
+1. **数据标签后必须 .align**：start.S 里 user_msg 字符串（.ascii+.byte）紧跟
+   `mmu_enable:` 标签，链接后 mmu_enable 落在 0x...259（非 4 字节对齐），bl 进去即
+   PC 异常、启动即 panic。数据后面的函数标签前一律 `.align 2`。
+2. **字面量池会倾倒到段尾**：GNU as 把 `ldr =xxx` 的字面量池放到 .text 段末尾
+   （start.o 的段尾=向量表之后），会污染向量表尾部填充区。用户态代码块后加
+   `.ltorg` 就地回收。
+3. **拷贝执行的代码块必须位置无关**：`ldr =user_msg` 的字面量池留在内核 .text，
+   拷贝页超出 ±1MB PC 相对范围，运行时读到的是垃圾。字符串放进代码块内、用
+   `adr` 取址（整块连续拷贝后偏移不变）。
+4. **C 异常帧结构体与 asm 帧偏移必须逐字节核对**：IRQ_SAVE 帧是
+   x0-x30(0-240)+空洞(248)+ELR(256)+SPSR(264) 共 288 字节；C 侧
+   `struct { unsigned long x[31]; elr; spsr; }` 的 elr 落在 248——错位 8 字节，
+   写 f->elr 实际写进空洞、写 f->spsr 实际覆盖真 ELR（eret 跳到 SPSR 值当 PC，
+   EC=0x22 PC 对齐错误的 FAR 就是 SPSR 值）。修正：结构体加 `pad` 占位。
+   **v0.14 曾因此让 rotest 的 f->elr+=4 静默失效**，修正后 rotest 恢复正常。
+5. **QEMU(cortex-a57) 实测怪癖**：L3 描述符 AP[2:1]=01（EL0+EL1 均可读写）时，
+   **EL1 取指该页会权限中止**（EC=0x21、IFSC=0xF），AP=00 则 EL1 取指正常；
+   而真正降到 EL0t 后取指正常。调试时别被"EL1 取指被拒"带偏——先确认 SPSR.M
+   是不是真降级了。定位工具链：peek 验证描述符 → at s1e1r 验证走表（PAR）→
+   -d int 看 QEMU 视角的 ESR/ELR。
+6. **EC 编码速记**（本次踩过）：0x15=SVC(A64)、0x20/0x21=指令中止(低EL/当前EL)、
+   0x24/0x25=数据中止(低EL/当前EL)、0x22=PC 对齐。IFSC/DFSC 0x0C~0x0F=权限错误
+   L1~L3、0x05~0x07=翻译错误。
+
+### 下一班建议（不变，顺延）
+1. 内核高地址映射（内核搬高 VA，为进程地址空间腾地方）
+2. slab 分配器（内核堆之上的通用对象池，配合 ktest 风格压测）
+3. 若做进程：v0.14 的 user_launch/SVC 骨架可直接复用，补 TTBR0 切换即可
