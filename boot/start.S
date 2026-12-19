@@ -9,8 +9,73 @@
  *
  * 遗产：v0.7 GIC+定时器中断、v0.6 uptime、v0.5 shell、v0.4 C 环境、v0.3 RX 路径
  */
-.section .text
+.section .text.boot, "ax"
 .global _start
+.global boot_l1
+
+// ---- 引导常量（与 link.ld / kernel.c 三处一致）----
+.equ HIGH_BASE, 0xFFFFFF8000000000   /* 高 VA 基准：PA = VMA - HIGH_BASE（见 link.ld） */
+.equ MAIR_VAL,  0x00000000004040FF   /* idx0 Normal WB, idx1 Device-nGnRE */
+/* T0SZ=25 | IRGN0/ORGN0 WB | SH0 内共享 | T1SZ=25 | IRGN1/ORGN1 WB | SH1 内共享
+ * | IPS=40 位；TG0/TG1 均 4KB（TG0=00，TG1=00），EPD1=0 允许 TTBR1 走表 */
+.equ TCR_VAL,   ((25UL << 0) | (1UL << 8) | (1UL << 10) | (3UL << 12) | (25UL << 16) | (1UL << 24) | (1UL << 26) | (3UL << 28) | (2UL << 32))
+
+// ---- 早期引导：物理地址运行，MMU 关闭 ----
+// 此段不能用 bl/b 调用高 VA 代码（±128MB 分支范围装不下 5.5e11 的偏移），
+// 也不能用 adrp 取高 VA 符号（±4GB 装不下），一律 ldr 绝对地址再减 HIGH_BASE 求 PA。
+_start:
+    // ---- 1. 清 .bss（PA = 高 VA - HIGH_BASE）----
+    ldr  x1, =HIGH_BASE
+    ldr  x0, =__bss_start
+    sub  x0, x0, x1
+    ldr  x2, =__bss_end
+    sub  x2, x2, x1
+1:  cmp  x0, x2
+    b.hs 2f
+    stp  xzr, xzr, [x0], #16
+    b    1b
+2:
+    // ---- 2. 填早期一级表 boot_l1（TTBR0/TTBR1 共用一张表）----
+    // [0]     = 设备区 1GB 块（PA 0，Device，AF+内共享）
+    // [1]     = RAM 1GB 块（PA 0x40000000，Normal，恒等映射保底）
+    // [0x201] = 高 VA 1GB 块（同指 PA 0x40000000）：
+    //           内核 VMA = 0xFFFFFF8000000000 + LMA，落在 VA 0xFFFFFF8040xxxxxx，
+    //           L1 下标 = (VA>>30)&0x1FF = 0x201，块内偏移与 PA 一致，
+    //           恰好 0xFFFFFF804008xxxx -> 0x4008xxxx
+    ldr  x0, =boot_l1
+    sub  x0, x0, x1
+    ldr  x3, =0x00000705
+    str  x3, [x0]
+    ldr  x3, =0x40000701
+    str  x3, [x0, #8]
+    ldr  x3, =0x40000701
+    str  x3, [x0, #0x1008]
+    dsb  sy
+    // ---- 3. 开 MMU：TTBR0 = TTBR1 = boot_l1 ----
+    msr  ttbr0_el1, x0
+    msr  ttbr1_el1, x0
+    ldr  x1, =TCR_VAL
+    msr  tcr_el1, x1
+    ldr  x1, =MAIR_VAL
+    msr  mair_el1, x1
+    isb
+    mrs  x3, sctlr_el1
+    orr  x3, x3, #1          // SCTLR.M = 1
+    msr  sctlr_el1, x3
+    isb
+    // ---- 4. 栈切到高 VA，跳进高地址内核（此后 PC 不再回低地址）----
+    ldr  x28, =__stack_top
+    mov  sp, x28
+    ldr  x4, =kernel_main
+    br   x4
+.ltorg
+
+.section .bss
+.align 12
+boot_l1:
+    .space 0x1000            /* 早期一级表：TTBR0/TTBR1 共用 */
+
+.section .text
 .global uart_puts
 .global uart_putc
 .global uart_getc
@@ -24,6 +89,7 @@
 .global mmu_enable
 .global read_sctlr
 .global hang
+.global vectors
 
 // ---- 寄存器常量 ----
 .equ UART_BASE, 0x09000000
@@ -36,25 +102,6 @@
 .equ ESR_EC_SHIFT, 26
 .equ ESR_EC_MASK,  0x3F
 
-_start:
-    // ---- 1. 先设栈（踩坑：uart_puts 会压栈，栈没设就调用会触发异常死循环）----
-    ldr  x28, =__stack_top
-    mov  sp, x28
-
-    // ---- 2. 串口问候 ----
-    ldr  x0, =msg_hello
-    bl   uart_puts
-
-    // ---- 3. 装载异常向量表 ----
-    ldr  x27, =vectors
-    msr  vbar_el1, x27
-    isb
-
-    // ---- 4. 直接清 .bss 进内核（v0.13 起同步异常走 sync_entry 恢复路径）----
-    ldr  x0, =__bss_start
-    ldr  x1, =__bss_end
-    b    clear_bss
-
 // ---- 异常处理路径：从向量表跳回来 ----
 exc_taken:
     ldr  x0, =msg_exc
@@ -65,20 +112,8 @@ exc_taken:
     ldr  x0, =msg_nl
     bl   uart_puts
 
-    // v0.4：向量表验证通过后，清零 .bss，跳入 C 内核
-    ldr  x0, =__bss_start
-    ldr  x1, =__bss_end
-    b    clear_bss
-clear_loop:
-    strb wzr, [x0], #1        // 逐字节清零，不依赖对齐
-clear_bss:
-    cmp  x0, x1
-    blo  clear_loop
-
-    bl   kernel_main           // C 环境首个内核函数，不返回
-
-    ldr  x0, =msg_fail
-    bl   uart_puts
+    // v0.15：FIQ/SError 落这里（未实现处理），打印 EC 后停机；
+    // 内核入口改由 .text.boot 开 MMU 后直接跳高 VA。
     bl   hang
 
 // ---- 死循环 ----

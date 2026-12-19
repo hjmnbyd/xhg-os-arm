@@ -33,6 +33,16 @@ extern void user_launch(unsigned long entry, unsigned long sp);
 extern char user_code[];
 extern char user_code_end[];
 
+/* link.ld：栈顶（栈在 .bss 之后 16KB），分配器从其页对齐处向上。
+ * v0.15：内核链接在高 VA（TTBR1 范围），VMA - LMA = KERNEL_VA_BASE；
+ * 引用内核自身符号的"物理地址"一律先减基准（与 link.ld/start.S 三处一致）。 */
+#define KERNEL_VA_BASE  0xFFFFFF8000000000UL
+extern char __stack_top;
+extern char boot_l1[];        /* 早期一级表（start.S .bss），TTBR0/TTBR1 共用 */
+#define STACK_TOP_PA \
+    ((((unsigned long)&__stack_top - KERNEL_VA_BASE) + 0x1000UL - 1) \
+        & ~(0x1000UL - 1))
+
 /* v0.14：用户态系统调用号 */
 #define SYS_PRINT  0UL
 #define SYS_EXIT   1UL
@@ -118,7 +128,7 @@ static const char *skip_spaces(const char *s)
 
 static void cmd_help(void)
 {
-    uart_puts("commands: help, ver, echo <text>, uptime, mmu, l2, pmem,\r\n");
+    uart_puts("commands: help, ver, hva, echo <text>, uptime, mmu, l2, pmem,\r\n");
     uart_puts("          palloc [dma], pfree <hex> [dma], ptest,\r\n");
     uart_puts("          kmalloc <bytes>, kfree <hex>, kheap, ktest,\r\n");
     uart_puts("          peek <hex>, poke <hex> <hex>, rotest, user,\r\n");
@@ -127,7 +137,32 @@ static void cmd_help(void)
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.14-user (aarch64, QEMU virt)\n");
+    uart_puts("XHG OS ARM64 v0.15-highva (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
+}
+
+/* v0.15：高地址映射布局速览 */
+static void cmd_hva(void)
+{
+    unsigned long ttbr0, ttbr1;
+    __asm__ volatile("mrs %0, ttbr0_el1" : "=r"(ttbr0));
+    __asm__ volatile("mrs %0, ttbr1_el1" : "=r"(ttbr1));
+    uart_puts("kernel  VMA 0x");
+    uart_puthex64((unsigned long)cmd_hva);
+    uart_puts(" -> PA 0x");
+    uart_puthex64((unsigned long)cmd_hva - KERNEL_VA_BASE);
+    uart_puts("\r\nTTBR0 (low VA, identity) = 0x");
+    uart_puthex64(ttbr0 & 0xFFFFFFFFFFFFUL);
+    uart_puts("\r\nTTBR1 (high VA, kernel)  = 0x");
+    uart_puthex64(ttbr1 & 0xFFFFFFFFFFFFUL);
+    uart_puts("\r\nboot_l1  VMA 0x");
+    uart_puthex64((unsigned long)boot_l1);
+    uart_puts(" PA 0x");
+    uart_puthex64((unsigned long)boot_l1 - KERNEL_VA_BASE);
+    uart_puts("\r\nstack top VMA 0x");
+    uart_puthex64((unsigned long)&__stack_top);
+    uart_puts(" PA 0x");
+    uart_puthex64(STACK_TOP_PA);
+    uart_puts("\r\nT0SZ=T1SZ=25: low VA 0-0x7FFFFFFFFF (user), high VA 0xFFFFFF8000000000+ (kernel)\r\n");
 }
 
 static void cmd_echo(const char *args)
@@ -210,11 +245,15 @@ static void mmu_init(void)
 
     unsigned long mair = (0xFFUL << 0)    /* idx0: Normal, inner+outer WB */
                        | (0x04UL << 8);   /* idx1: Device-nGnRE */
-    /* T0SZ=25（39 位 VA，L1 起表），TG0=4KB，WB 缓存属性，内共享，IPS=40 位 */
+    /* v0.15：双范围地址空间。T0SZ=T1SZ=25（各 39 位 VA），TG0/TG1=4KB，
+     * EPD1=0 允许 TTBR1 走表（高 VA 内核映像靠 boot_l1 的 1GB 块映射，
+     * TTBR1 由 start.S 早期引导装入，这里不动）。 */
     unsigned long tcr = (25UL << 0) | (1UL << 8) | (1UL << 10) | (3UL << 12)
-                      | (2UL << 32) | (1UL << 23) /* EPD1：TTBR1 不用，关走表 */;
+                      | (25UL << 16) | (1UL << 24) | (1UL << 26) | (3UL << 28)
+                      | (2UL << 32);
 
-    mmu_enable(mair, tcr, (unsigned long)l1_table);
+    /* v0.15：l1_table 在 .bss（高 VA），TTBR0 必须装物理地址 */
+    mmu_enable(mair, tcr, (unsigned long)l1_table - KERNEL_VA_BASE);
 }
 
 static void cmd_mmu(void)
@@ -243,9 +282,6 @@ static void cmd_mmu(void)
  * 收包引擎默认不上电（本版无网络驱动，仅划区预留）。 */
 #define DMA_POOL_SIZE   (1UL << 20)
 #define DMA_POOL_BASE   (RAM_END - DMA_POOL_SIZE)
-
-/* link.ld：栈顶（栈在 .bss 之后 16KB），分配器从其页对齐处向上 */
-extern char __stack_top;
 
 /* 侵入式空闲链表：空闲页头 8 字节存 next 指针，无元数据开销 */
 struct freelist {
@@ -300,8 +336,7 @@ static int page_free(struct freelist **head, void *p, unsigned long *free_cnt,
 
 static void pmm_init(void)
 {
-    unsigned long gen_start = ((unsigned long)&__stack_top + PAGE_SIZE - 1)
-                              & ~(PAGE_SIZE - 1);
+    unsigned long gen_start = STACK_TOP_PA;
     pool_init(gen_start, DMA_POOL_BASE, &gen_head, &gen_total, &gen_free_cnt);
     pool_init(DMA_POOL_BASE, RAM_END, &dma_head, &dma_total, &dma_free_cnt);
 }
@@ -480,8 +515,7 @@ static void cmd_pfree(const char *args)
                              &dma_total, DMA_POOL_BASE, RAM_END)
                  : page_free(&gen_head, (void *)pa, &gen_free_cnt,
                              &gen_total,
-                             ((unsigned long)&__stack_top + PAGE_SIZE - 1)
-                                 & ~(PAGE_SIZE - 1),
+                             STACK_TOP_PA,
                              DMA_POOL_BASE);
     if (rc == 0) {
         uart_puts("freed 0x");
@@ -516,8 +550,7 @@ static void cmd_ptest(void)
 
     while (n > 0)
         page_free(&gen_head, ptest_slots[--n], &gen_free_cnt, &gen_total,
-                  ((unsigned long)&__stack_top + PAGE_SIZE - 1)
-                      & ~(PAGE_SIZE - 1),
+                  STACK_TOP_PA,
                   DMA_POOL_BASE);
 
     while (n < PTEST_MAX &&
@@ -531,8 +564,7 @@ static void cmd_ptest(void)
 
     while (n > 0)
         page_free(&gen_head, ptest_slots[--n], &gen_free_cnt, &gen_total,
-                  ((unsigned long)&__stack_top + PAGE_SIZE - 1)
-                      & ~(PAGE_SIZE - 1),
+                  STACK_TOP_PA,
                   DMA_POOL_BASE);
 
     uart_puts("ptest: pass1=");
@@ -1059,8 +1091,7 @@ static void cmd_rotest(void)
         uart_puts("  CHECK FAIL\r\n");
 
     page_free(&gen_head, p, &gen_free_cnt, &gen_total,
-              ((unsigned long)&__stack_top + PAGE_SIZE - 1)
-                  & ~(PAGE_SIZE - 1),
+              STACK_TOP_PA,
               DMA_POOL_BASE);
 }
 
@@ -1102,12 +1133,10 @@ resume:
     *desc &= ~(1UL << 6);         /* 恢复 EL1 专属，再归还 */
     tlb_flush();
     page_free(&gen_head, code, &gen_free_cnt, &gen_total,
-              ((unsigned long)&__stack_top + PAGE_SIZE - 1)
-                  & ~(PAGE_SIZE - 1),
+              STACK_TOP_PA,
               DMA_POOL_BASE);
     page_free(&gen_head, stk, &gen_free_cnt, &gen_total,
-              ((unsigned long)&__stack_top + PAGE_SIZE - 1)
-                  & ~(PAGE_SIZE - 1),
+              STACK_TOP_PA,
               DMA_POOL_BASE);
 }
 
@@ -1125,6 +1154,11 @@ static void exec_line(const char *line)
     if (line[0] == 'v' && line[1] == 'e' && line[2] == 'r'
         && (line[3] == '\0' || line[3] == ' ')) {
         cmd_ver();
+        return;
+    }
+    if (line[0] == 'h' && line[1] == 'v' && line[2] == 'a'
+        && (line[3] == '\0' || line[3] == ' ')) {
+        cmd_hva();
         return;
     }
     if (line[0] == 'c' && line[1] == 'l' && line[2] == 'e' && line[3] == 'a' && line[4] == 'r'
@@ -1223,6 +1257,11 @@ static void exec_line(const char *line)
 
 void kernel_main(void)
 {
+    /* v0.15：VBAR 改由 C 侧装载（旧 _start 引导路径已并入 .text.boot 早期段）；
+     * vectors 符号现在是高 VA，VBAR 走 TTBR1 翻译到同一物理页 */
+    extern char vectors[];
+    __asm__ volatile("msr vbar_el1, %0\nisb" :: "r"((unsigned long)vectors) : "memory");
+
     uart_puts("C kernel_main entered!\n");
 
     /* v0.7：GIC + 虚拟定时器，每秒一次 IRQ */
@@ -1247,7 +1286,7 @@ void kernel_main(void)
 
     /* v0.10：内核堆——从通用池划 2MB，kmalloc/kfree 就位 */
     kheap_init();
-    uart_puts("v0.14 shell online, type 'help' (IRQ/MMU/L2/PMM/kheap/peek/sync/user on)\n");
+    uart_puts("v0.15 shell online, type 'help' (IRQ/MMU/L2/PMM/kheap/peek/sync/user/highva on)\n");
 
     for (;;) {
         uart_puts("xhg> ");
