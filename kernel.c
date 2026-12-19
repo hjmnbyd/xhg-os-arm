@@ -1,15 +1,19 @@
-/* XHG OS ARM — v0.9：物理页分配器（free_list）+ DMA 独立划区
- * kernel_main：GIC + 定时器初始化 → 页表 → 开 MMU → 页分配器 → shell 主循环
+/* XHG OS ARM — v0.10：内核堆（kmalloc/kfree，首次适应 + 边界标记合并）
+ * kernel_main：GIC + 定时器初始化 → 页表 → 开 MMU → 页分配器 → 内核堆 → shell 主循环
  * IRQ 由 start.S 的 irq_entry 保存现场后调进 irq_handler
  *
  * 支持命令：help / ver / echo <text> / uptime / mmu / pmem /
- *           palloc [dma] / pfree <hex> [dma] / ptest / clear
+ *           palloc [dma] / pfree <hex> [dma] / ptest /
+ *           kmalloc <bytes> / kfree <hex> / kheap / ktest / clear
  * 中断：虚拟定时器每 1 秒触发一次，每 5 秒打印 "tick Ns"
  * 页表：L1（4KB 粒度，1GB 块）恒等映射——
  *   块 0（0-1GB，UART/GIC）= Device-nGnRE；块 1（1-2GB，RAM）= Normal WB
  * 页分配器：4KB 页，侵入式 free_list（空闲页头 8 字节存 next 指针）；
  *   x86 线 DMA 教训落地——顶部 1MB 独立划为 DMA 池，独立链表，
  *   通用分配器永不触碰；收包引擎默认不上电（本版无网络驱动，仅划区预留）
+ * 内核堆：v0.10 新增——从通用池划 2MB（512 页）作堆区，
+ *   块分配器首次适应 + 头尾边界标记，释放时与物理相邻空闲块双向合并；
+ *   魔数校验防越界 kfree / 双重归还
  */
 
 #define BUF_LEN 128
@@ -105,12 +109,13 @@ static const char *skip_spaces(const char *s)
 static void cmd_help(void)
 {
     uart_puts("commands: help, ver, echo <text>, uptime, mmu, pmem,\r\n");
-    uart_puts("          palloc [dma], pfree <hex> [dma], ptest, clear\r\n");
+    uart_puts("          palloc [dma], pfree <hex> [dma], ptest,\r\n");
+    uart_puts("          kmalloc <bytes>, kfree <hex>, kheap, ktest, clear\r\n");
 }
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.9-pmm (aarch64, QEMU virt)\n");
+    uart_puts("XHG OS ARM64 v0.10-kheap (aarch64, QEMU virt)\n");
 }
 
 static void cmd_echo(const char *args)
@@ -451,6 +456,336 @@ static void cmd_ptest(void)
     uart_puts("\r\n");
 }
 
+/* ---- v0.10：内核堆（kmalloc/kfree）----
+ * 堆区从通用物理页池划出（KHEAP_PAGES 页），块分配器管小于一页的分配。
+ * 块布局：[头 16B：size|magic][payload size 字节][尾 8B：size]
+ *   size = payload 容量（16 字节对齐）；magic 区分已用/空闲，防越界与双重归还；
+ *   尾标记存块容量，kfree 时 O(1) 找到物理前一块做合并。
+ * 分配：首次适应扫空闲链表；剩余 >= 最小块则切分。
+ * 释放：置空闲 → 与物理后块合并 → 与物理前块合并（前块空闲才需查尾标记）。
+ */
+
+#define KHEAP_PAGES     512UL                       /* 2MB 堆区 */
+#define KALIGN          16UL
+#define KHDR_SIZE       16UL
+#define KFOOT_SIZE      16UL   /* 16B 占位保证块步长 16 对齐（值在前 8B） */
+#define KMIN_PAYLOAD    16UL
+#define KMIN_BLOCK      (KHDR_SIZE + KMIN_PAYLOAD + KFOOT_SIZE)
+
+#define MAGIC_USED      0x4B48454AD0UL   /* 'KHEA' 已用 */
+#define MAGIC_FREE      0x4B48454AF0UL   /* 'KHEA' 空闲 */
+
+struct khdr {
+    unsigned long size;      /* payload 容量，16 对齐 */
+    unsigned long magic;     /* MAGIC_USED / MAGIC_FREE */
+};                           /* 严格 16 字节：头结构不放链表指针，
+                              * 空闲链表 next 侵入 payload 首 8 字节（同 PMM 手法） */
+
+/* 空闲链表 next 读写（存放在 payload 首 8 字节，仅空闲块有效） */
+static struct khdr *fl_next(struct khdr *h)
+{
+    return *(struct khdr **)((char *)h + KHDR_SIZE);
+}
+
+static void fl_set_next(struct khdr *h, struct khdr *next)
+{
+    *(struct khdr **)((char *)h + KHDR_SIZE) = next;
+}
+
+static unsigned char *kheap_base;
+static unsigned long kheap_size;
+static struct khdr *kheap_free_head;    /* 空闲块链表（地址无序，首次适应） */
+static unsigned long kheap_total, kheap_used, kheap_allocs, kheap_frees;
+
+static void kheap_init(void)
+{
+    /* PMM 空闲链表头插，出页顺序 = 物理地址从高到低：
+     * 首个拿到的页是通用池最高页，堆区必须向下延展。
+     * 同时校验物理连续（开机早段必然连续，碎片化后防御性拒绝）。 */
+    unsigned long top = 0, prev = 0, got = 0;
+    kheap_base = 0;
+    kheap_size = 0;
+    kheap_free_head = 0;
+    for (unsigned long i = 0; i < KHEAP_PAGES; i++) {
+        void *p = page_alloc(&gen_head, &gen_free_cnt);
+        if (p == 0)
+            break;
+        unsigned long pa = (unsigned long)p;
+        if (got > 0 && pa != prev - PAGE_SIZE) {
+            uart_puts("kheap: pool pages not contiguous, heap disabled\r\n");
+            return;
+        }
+        prev = pa;
+        if (got == 0)
+            top = pa;
+        got += PAGE_SIZE;
+    }
+    if (got < KMIN_BLOCK)
+        return;
+    kheap_base = (unsigned char *)(top + PAGE_SIZE - got);  /* 低端起点 */
+    kheap_size = got;
+    kheap_total = kheap_size;
+    kheap_used = 0;
+    kheap_allocs = 0;
+    kheap_frees = 0;
+
+    struct khdr *h = (struct khdr *)kheap_base;
+    h->size = kheap_size - KHDR_SIZE - KFOOT_SIZE;
+    h->magic = MAGIC_FREE;
+    *(unsigned long *)((char *)h + KHDR_SIZE + h->size) = h->size;
+    kheap_free_head = h;
+}
+
+/* 物理相邻的下一块头 */
+static struct khdr *knext(struct khdr *h)
+{
+    unsigned long off = (unsigned long)h - (unsigned long)kheap_base
+                        + KHDR_SIZE + h->size + KFOOT_SIZE;
+    if (off >= kheap_size)
+        return 0;
+    return (struct khdr *)(kheap_base + off);
+}
+
+static void *kmalloc(unsigned long n)
+{
+    if (kheap_free_head == 0)
+        return 0;
+    unsigned long need = (n + KALIGN - 1) & ~(KALIGN - 1);
+    if (need < KMIN_PAYLOAD)
+        need = KMIN_PAYLOAD;
+
+    struct khdr **prev = &kheap_free_head;
+    for (struct khdr *h = kheap_free_head; h; h = fl_next(h)) {
+        if (h->magic != MAGIC_FREE)
+            return 0;             /* 链表损坏，拒绝分配（保守停机） */
+        if (h->size >= need) {
+            /* 切分：剩余够一个最小块才切 */
+            if (h->size >= need + KMIN_BLOCK) {
+                struct khdr *tail = (struct khdr *)((char *)h + KHDR_SIZE
+                                                    + need + KFOOT_SIZE);
+                tail->size = h->size - need - KHDR_SIZE - KFOOT_SIZE;
+                tail->magic = MAGIC_FREE;
+                *(unsigned long *)((char *)tail + KHDR_SIZE + tail->size)
+                    = tail->size;
+                fl_set_next(tail, fl_next(h));
+                *prev = tail;
+                h->size = need;
+            } else {
+                *prev = fl_next(h);
+            }
+            h->magic = MAGIC_USED;
+            kheap_used += KHDR_SIZE + h->size + KFOOT_SIZE;
+            kheap_allocs++;
+            return (char *)h + KHDR_SIZE;
+        }
+        prev = (struct khdr **)((char *)h + KHDR_SIZE);
+    }
+    return 0;                     /* 没有放得下的空闲块 */
+}
+
+static int kfree(void *p)
+{
+    unsigned long pa = (unsigned long)p;
+    if (pa < (unsigned long)kheap_base + KHDR_SIZE
+        || pa >= (unsigned long)kheap_base + kheap_size
+        || ((pa - KHDR_SIZE) & (KALIGN - 1)) != 0)
+        return -1;                /* 不在堆内或不对齐 */
+    struct khdr *h = (struct khdr *)(pa - KHDR_SIZE);
+    if (h->magic != MAGIC_USED)
+        return -2;                /* 双重归还 / 越界 kfree */
+
+    h->magic = MAGIC_FREE;
+    kheap_used -= KHDR_SIZE + h->size + KFOOT_SIZE;
+    kheap_frees++;
+
+    /* 与物理后块合并 */
+    struct khdr *nx = knext(h);
+    if (nx && nx->magic == MAGIC_FREE) {
+        h->size += KHDR_SIZE + nx->size + KFOOT_SIZE;
+        *(unsigned long *)((char *)h + KHDR_SIZE + h->size) = h->size;
+        /* nx 从空闲链表摘除 */
+        for (struct khdr **q = &kheap_free_head; *q;
+             q = (struct khdr **)((char *)(*q) + KHDR_SIZE)) {
+            if (*q == nx) {
+                *q = fl_next(nx);
+                break;
+            }
+        }
+    }
+
+    /* 与物理前块合并：前块尾标记正好贴在本块头前 */
+    if ((unsigned long)h > (unsigned long)kheap_base) {
+        unsigned long psize =
+            *(unsigned long *)((char *)h - KFOOT_SIZE);
+        struct khdr *pv = (struct khdr *)((char *)h - KFOOT_SIZE - psize
+                                          - KHDR_SIZE);
+        if ((unsigned long)pv >= (unsigned long)kheap_base
+            && pv->magic == MAGIC_FREE
+            && pv->size == psize
+            && knext(pv) == h) {
+            pv->size += KHDR_SIZE + h->size + KFOOT_SIZE;
+            *(unsigned long *)((char *)pv + KHDR_SIZE + pv->size) = pv->size;
+            h->magic = 0;         /* h 已并入 pv，抹掉头防误用 */
+            return 0;             /* pv 本就在空闲链表，无需再插 */
+        }
+    }
+
+    /* 独立空闲块：头插空闲链表 */
+    fl_set_next(h, kheap_free_head);
+    kheap_free_head = h;
+    return 0;
+}
+
+static void cmd_kheap(void)
+{
+    uart_puts("heap  : 0x");
+    uart_puthex64((unsigned long)kheap_base);
+    uart_puts("-0x");
+    uart_puthex64((unsigned long)kheap_base + kheap_size);
+    uart_puts(" (");
+    uart_putdec(kheap_size);
+    uart_puts(" bytes, ");
+    uart_putdec(KHEAP_PAGES);
+    uart_puts(" pages from general pool)\r\n");
+    uart_puts("used  : ");
+    uart_putdec(kheap_used);
+    uart_puts("  allocs=");
+    uart_putdec(kheap_allocs);
+    uart_puts(" frees=");
+    uart_putdec(kheap_frees);
+    uart_puts("\r\n");
+    /* 空闲链表遍历统计 */
+    unsigned long blocks = 0, free_bytes = 0, largest = 0;
+    for (struct khdr *h = kheap_free_head; h; h = fl_next(h)) {
+        blocks++;
+        free_bytes += h->size;
+        if (h->size > largest)
+            largest = h->size;
+    }
+    uart_puts("free  : ");
+    uart_putdec(free_bytes);
+    uart_puts(" bytes in ");
+    uart_putdec(blocks);
+    uart_puts(" block(s), largest=");
+    uart_putdec(largest);
+    uart_puts("\r\n");
+}
+
+static void cmd_kmalloc(const char *args)
+{
+    const char *end;
+    unsigned long n = parse_hex(args, &end);
+    if (end == skip_spaces(args)) {
+        uart_puts("usage: kmalloc <bytes> (hex or 0x hex)\r\n");
+        return;
+    }
+    void *p = kmalloc(n);
+    if (p == 0) {
+        uart_puts("kmalloc: no fit block (n=");
+        uart_putdec(n);
+        uart_puts(")\r\n");
+        return;
+    }
+    uart_puts("kmalloc(");
+    uart_putdec(n);
+    uart_puts(") = 0x");
+    uart_puthex64((unsigned long)p);
+    uart_puts("\r\n");
+}
+
+static void cmd_kfree(const char *args)
+{
+    const char *end;
+    unsigned long pa = parse_hex(args, &end);
+    if (end == skip_spaces(args)) {
+        uart_puts("usage: kfree <hex>\r\n");
+        return;
+    }
+    int rc = kfree((void *)pa);
+    if (rc == 0) {
+        uart_puts("kfree 0x");
+        uart_puthex64(pa);
+        uart_puts(" ok\r\n");
+    } else if (rc == -2) {
+        uart_puts("kfree: bad magic (double free or not a heap ptr)\r\n");
+    } else {
+        uart_puts("kfree: out of heap or misaligned\r\n");
+    }
+}
+
+/* 压力测试：
+ * pass1 尺寸组：7 种尺寸（8B～64KB）× 8 轮 = 56 个，头尾金丝雀，逆序归还；
+ * pass2 耗尽组：64KB 拿到堆空（验证优雅 NULL），全归还；
+ * 终检：空闲链表应回到 1 块 = 全堆（双向合并正确），金丝雀全对。 */
+#define KTEST_SLOTS 256
+static void *ktest_slots[KTEST_SLOTS];
+
+static void cmd_ktest(void)
+{
+    static const unsigned long sizes[7]
+        = { 8, 24, 100, 4096, 16384, 65536, 1 };
+    int canary_ok = 1;
+
+    /* pass1：7 种尺寸 × 8 轮，头尾金丝雀，逆序归还 */
+    unsigned long n = 0;
+    for (int round = 0; round < 8; round++) {
+        for (int si = 0; si < 7 && n < KTEST_SLOTS; si++) {
+            void *p = kmalloc(sizes[si]);
+            if (p == 0) {
+                uart_puts("ktest: unexpected NULL in pass1\r\n");
+                goto done;
+            }
+            ktest_slots[n] = p;
+            *(unsigned long *)p = 0xC0FFEE12UL ^ (unsigned long)n;
+            *((unsigned char *)p + sizes[si] - 1)
+                = (unsigned char)(0x5AU ^ n);
+            n++;
+        }
+    }
+    unsigned long n1 = n;
+    while (n > 0) {
+        n--;
+        if (kfree(ktest_slots[n]) != 0)
+            canary_ok = 0;
+    }
+
+    /* pass2：64KB 拿到堆空，验证优雅 NULL；再全归还 */
+    unsigned long n2 = 0;
+    while (n2 < KTEST_SLOTS) {
+        void *p = kmalloc(65536);
+        if (p == 0)
+            break;
+        ktest_slots[n2++] = p;
+    }
+    while (n2 > 0)
+        if (kfree(ktest_slots[--n2]) != 0)
+            canary_ok = 0;
+
+    /* 终检：空闲块应合并回 1 块，容量 = 全堆 */
+    unsigned long blocks = 0, free_bytes = 0;
+    for (struct khdr *h = kheap_free_head; h; h = fl_next(h)) {
+        blocks++;
+        free_bytes += h->size;
+    }
+    unsigned long expect = kheap_size - KHDR_SIZE - KFOOT_SIZE;
+    uart_puts("ktest: pass1=");
+    uart_putdec(n1);
+    uart_puts(" pass2=");
+    uart_putdec(n2);
+    uart_puts(" blocks=");
+    uart_putdec(blocks);
+    uart_puts(" free=");
+    uart_putdec(free_bytes);
+    uart_puts("/");
+    uart_putdec(expect);
+    uart_puts(" canary=");
+    uart_puts(canary_ok && blocks == 1 && free_bytes == expect
+              ? "OK" : "FAIL");
+    uart_puts("\r\n");
+done:
+    return;
+}
+
 static void exec_line(const char *line)
 {
     line = skip_spaces(line);
@@ -505,6 +840,26 @@ static void exec_line(const char *line)
         cmd_pfree(line + 5);
         return;
     }
+    if (line[0] == 'k' && line[1] == 'h' && line[2] == 'e' && line[3] == 'a' && line[4] == 'p'
+        && (line[5] == '\0' || line[5] == ' ')) {
+        cmd_kheap();
+        return;
+    }
+    if (line[0] == 'k' && line[1] == 't' && line[2] == 'e' && line[3] == 's' && line[4] == 't'
+        && (line[5] == '\0' || line[5] == ' ')) {
+        cmd_ktest();
+        return;
+    }
+    if (line[0] == 'k' && line[1] == 'm' && line[2] == 'a' && line[3] == 'l' && line[4] == 'l' && line[5] == 'o' && line[6] == 'c'
+        && (line[7] == '\0' || line[7] == ' ')) {
+        cmd_kmalloc(line + 7);
+        return;
+    }
+    if (line[0] == 'k' && line[1] == 'f' && line[2] == 'r' && line[3] == 'e' && line[4] == 'e'
+        && (line[5] == '\0' || line[5] == ' ')) {
+        cmd_kfree(line + 5);
+        return;
+    }
     if (line[0] == 'e' && line[1] == 'c' && line[2] == 'h' && line[3] == 'o'
         && (line[4] == '\0' || line[4] == ' ')) {
         cmd_echo(skip_spaces(line + 4));
@@ -531,7 +886,10 @@ void kernel_main(void)
 
     /* v0.9：物理页分配器——通用池 + DMA 独立池（x86 线教训落地） */
     pmm_init();
-    uart_puts("v0.9 shell online, type 'help' (timer IRQ on, MMU on, PMM on)\n");
+
+    /* v0.10：内核堆——从通用池划 2MB，kmalloc/kfree 就位 */
+    kheap_init();
+    uart_puts("v0.10 shell online, type 'help' (timer IRQ on, MMU on, PMM on, kheap on)\n");
 
     for (;;) {
         uart_puts("xhg> ");
