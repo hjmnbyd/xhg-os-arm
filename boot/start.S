@@ -247,6 +247,34 @@ user_code_end:
 
 .ltorg                     // v0.14：就地倾倒字面量池，避免落进向量表尾部填充区
 
+// ---- 坏进程代码（v0.18）：故意摸进程表没映的 VA，验证 EL0 异常隔离 ----
+// 同样位置无关（adr 取址），必须经 proc 私有地址空间跑——
+// 内核恒等表把 0x30000000 落在设备 1GB 块里，摸不出中止
+.global user_bad
+.global user_bad_end
+user_bad:
+    mov  x0, #0
+    adr  x1, bad_msg
+    svc  #0
+    mov  x2, #0x3000
+    movk x2, #0x3000, lsl #16   // x2 = 0x30000000（进程表未映射）
+    ldr  x3, [x2]               // EL0 数据中止 → 内核杀进程
+    mov  x0, #0
+    adr  x1, bad_msg2
+    svc  #0                     // 不应到达
+    mov  x0, #1
+    mov  x1, #7
+    svc  #1
+bad_msg:
+    .ascii "bad: about to touch unmapped\n"
+    .byte 0
+bad_msg2:
+    .ascii "bad: SURVIVED (must not print)\n"
+    .byte 0
+user_bad_end:
+
+.ltorg
+
 // ---- mmu_enable：x0=MAIR, x1=TCR, x2=TTBR0，装表后置 SCTLR.M 开 MMU ----
 // 调用前页表必须已填好且恒等映射当前 PC 所在区域
 .align 2                   // v0.14：前面是字符串数据，标签必须拉回 4 字节对齐

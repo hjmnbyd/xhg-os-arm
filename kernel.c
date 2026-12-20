@@ -32,6 +32,8 @@ extern void hang(void);
 extern void user_launch(unsigned long entry, unsigned long sp);
 extern char user_code[];
 extern char user_code_end[];
+extern char user_bad[];
+extern char user_bad_end[];
 
 /* link.ld：栈顶（栈在 .bss 之后 16KB），分配器从其页对齐处向上。
  * v0.15：内核链接在高 VA（TTBR1 范围），VMA - LMA = KERNEL_VA_BASE；
@@ -131,14 +133,14 @@ static void cmd_help(void)
     uart_puts("commands: help, ver, hva, echo <text>, uptime, mmu, l2, pmem,\r\n");
     uart_puts("          palloc [dma], pfree <hex> [dma], ptest,\r\n");
     uart_puts("          kmalloc <bytes>, kfree <hex>, kheap, ktest,\r\n");
-    uart_puts("          stest, slab, proc, clear\r\n");
+    uart_puts("          stest, slab, proc, bad, clear\r\n");
     uart_puts("          peek <hex>, poke <hex> <hex>, rotest, user,\r\n");
     uart_puts("          clear\r\n");
 }
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.17-proc (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
+    uart_puts("XHG OS ARM64 v0.18-isolation (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
 }
 
 /* v0.15：高地址映射布局速览 */
@@ -1305,6 +1307,26 @@ unsigned long sync_handler(unsigned long esr, unsigned long far,
         return 0;
     }
 
+    /* v0.18：EL0 异常隔离——来自低 EL 的中止/对齐类异常不再 panic，
+     * 杀掉肇事进程回内核，系统照常跑（内核自身异常仍走 panic）。 */
+    if ((f->spsr & 0xFUL) == 0UL
+        && (ec == 0x20 || ec == 0x21 || ec == 0x22 || ec == 0x24
+            || ec == 0x25 || ec == 0x2C)) {
+        uart_puts("\n[proc] killed: EC=0x");
+        uart_puthex64(ec);
+        uart_puts(" DFSC=0x");
+        uart_puthex64(dfsc);
+        uart_puts(" FAR=0x");
+        uart_puthex64(far);
+        uart_puts("\r\n");
+        g_user_exit_code = 0x100UL + ec;   /* 非正常退出码：256+EC */
+        f->elr = g_user_exit_target;
+        unsigned long daif;
+        __asm__ volatile("mrs %0, daif" : "=r"(daif));
+        f->spsr = 0x5UL | ((daif & 0xFUL) << 6);
+        return 0;
+    }
+
     uart_puts("\n[sync] EC=0x");
     uart_puthex64(ec);
     uart_puts(" DFSC=0x");
@@ -1436,7 +1458,7 @@ resume:
 #define PROC_STACK_TOP  0x10200000UL
 #define PROC_STACK_VA   (PROC_STACK_TOP - PAGE_SIZE)
 
-static void cmd_proc(void)
+static void proc_run(const char *blob, unsigned long blob_len)
 {
     void *code = page_alloc(&gen_head, &gen_free_cnt);
     void *stk = page_alloc(&gen_head, &gen_free_cnt);
@@ -1448,9 +1470,8 @@ static void cmd_proc(void)
         return;
     }
 
-    unsigned long len = (unsigned long)(user_code_end - user_code);
-    for (unsigned long i = 0; i < len; i++)
-        ((unsigned char *)code)[i] = ((unsigned char *)user_code)[i];
+    for (unsigned long i = 0; i < blob_len; i++)
+        ((unsigned char *)code)[i] = blob[i];
 
     /* 建进程页表（此刻还在内核恒等表上，直接按 PA 写） */
     unsigned long *p1 = (unsigned long *)tl1;
@@ -1506,6 +1527,16 @@ resume:
               STACK_TOP_PA, DMA_POOL_BASE);
     page_free(&gen_head, tl3, &gen_free_cnt, &gen_total,
               STACK_TOP_PA, DMA_POOL_BASE);
+}
+
+static void cmd_proc(void)
+{
+    proc_run(user_code, (unsigned long)(user_code_end - user_code));
+}
+
+static void cmd_bad(void)
+{
+    proc_run(user_bad, (unsigned long)(user_bad_end - user_bad));
 }
 
 static void exec_line(const char *line)
@@ -1628,6 +1659,11 @@ static void exec_line(const char *line)
         cmd_proc();
         return;
     }
+    if (line[0] == 'b' && line[1] == 'a' && line[2] == 'd'
+        && (line[3] == '\0' || line[3] == ' ')) {
+        cmd_bad();
+        return;
+    }
     if (line[0] == 'e' && line[1] == 'c' && line[2] == 'h' && line[3] == 'o'
         && (line[4] == '\0' || line[4] == ' ')) {
         cmd_echo(skip_spaces(line + 4));
@@ -1669,7 +1705,7 @@ void kernel_main(void)
 
     /* v0.10：内核堆——从通用池划 2MB，kmalloc/kfree 就位 */
     kheap_init();
-    uart_puts("v0.17 shell online, type 'help' (IRQ/MMU/L2/PMM/kheap/peek/sync/user/highva/slab/proc on)\n");
+    uart_puts("v0.18 shell online, type 'help' (IRQ/MMU/L2/PMM/kheap/peek/sync/user/highva/slab/proc/isolation on)\n");
 
     for (;;) {
         uart_puts("xhg> ");
