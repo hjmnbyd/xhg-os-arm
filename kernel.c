@@ -131,14 +131,14 @@ static void cmd_help(void)
     uart_puts("commands: help, ver, hva, echo <text>, uptime, mmu, l2, pmem,\r\n");
     uart_puts("          palloc [dma], pfree <hex> [dma], ptest,\r\n");
     uart_puts("          kmalloc <bytes>, kfree <hex>, kheap, ktest,\r\n");
-    uart_puts("          stest, slab, clear\r\n");
+    uart_puts("          stest, slab, proc, clear\r\n");
     uart_puts("          peek <hex>, poke <hex> <hex>, rotest, user,\r\n");
     uart_puts("          clear\r\n");
 }
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.16-slab (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
+    uart_puts("XHG OS ARM64 v0.17-proc (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
 }
 
 /* v0.15：高地址映射布局速览 */
@@ -1425,6 +1425,89 @@ resume:
               DMA_POOL_BASE);
 }
 
+/* ---- v0.17：进程雏形——私有地址空间 + TTBR0 切换 ----
+ * 用户进程拿到自己的一套 L1/L2/L3（TTBR0 指过去），内核高 VA 走 TTBR1 不受影响；
+ * 进程表只带三样：设备区 2MB 块（SVC 里内核要用 UART/GIC）、用户代码页、用户栈页，
+ * 内核恒等 RAM 区一概不映——用户摸不到内核页池，越界即翻译中止。
+ * 用户 VA 固定：代码 0x10000000，栈顶 0x10200000（L2[128] 一张 L3 全覆盖）。
+ * 退出后切回内核恒等表，五页全还。 */
+
+#define PROC_CODE_VA    0x10000000UL
+#define PROC_STACK_TOP  0x10200000UL
+#define PROC_STACK_VA   (PROC_STACK_TOP - PAGE_SIZE)
+
+static void cmd_proc(void)
+{
+    void *code = page_alloc(&gen_head, &gen_free_cnt);
+    void *stk = page_alloc(&gen_head, &gen_free_cnt);
+    void *tl1 = page_alloc(&gen_head, &gen_free_cnt);
+    void *tl2 = page_alloc(&gen_head, &gen_free_cnt);
+    void *tl3 = page_alloc(&gen_head, &gen_free_cnt);
+    if (!code || !stk || !tl1 || !tl2 || !tl3) {
+        uart_puts("proc: palloc failed\r\n");
+        return;
+    }
+
+    unsigned long len = (unsigned long)(user_code_end - user_code);
+    for (unsigned long i = 0; i < len; i++)
+        ((unsigned char *)code)[i] = ((unsigned char *)user_code)[i];
+
+    /* 建进程页表（此刻还在内核恒等表上，直接按 PA 写） */
+    unsigned long *p1 = (unsigned long *)tl1;
+    unsigned long *p2 = (unsigned long *)tl2;
+    unsigned long *p3 = (unsigned long *)tl3;
+    for (int i = 0; i < 512; i++) {
+        p1[i] = 0;
+        p2[i] = 0;
+        p3[i] = 0;
+    }
+    /* 设备区 0x08000000-0x09FFFFFF：16 张 2MB 块（GIC+UART，SVC 处理要用） */
+    for (unsigned long i = 0; i < 16; i++)
+        p2[(0x08000000UL >> 21) + i] = make_block(0x08000000UL + i * (2UL << 20),
+                                                  ATTR_DEVICE);
+    /* 用户区 L2[128] → L3：代码页 + 栈页，AP[2:1]=01 放开 EL0 */
+    p2[PROC_CODE_VA >> 21] = ((unsigned long)tl3 & ~0xFFFUL) | 0x3UL;
+    p3[(PROC_CODE_VA >> 12) & 0x1FF]
+        = make_page((unsigned long)code, ATTR_NORMAL) | (1UL << 6);
+    p3[(PROC_STACK_VA >> 12) & 0x1FF]
+        = make_page((unsigned long)stk, ATTR_NORMAL) | (1UL << 6);
+    p1[0] = ((unsigned long)tl2 & ~0xFFFUL) | 0x3UL;   /* L1[0]：低 VA 0-1GB */
+
+    unsigned long kern_ttbr0
+        = (unsigned long)l1_table - KERNEL_VA_BASE;    /* 内核恒等表 PA */
+
+    uart_puts("proc: ttbr0 -> 0x");
+    uart_puthex64((unsigned long)tl1 & ~0xFFFUL);
+    uart_puts(", user code 0x");
+    uart_puthex64(PROC_CODE_VA);
+    uart_puts("\r\n");
+
+    __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"((unsigned long)tl1 & ~0xFFFUL) : "memory");
+    tlb_flush();
+
+    g_user_exit_target = (unsigned long)&&resume;
+    user_launch(PROC_CODE_VA, PROC_STACK_TOP);
+resume:
+    /* 落回内核先切回恒等表再碰低 VA */
+    __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"(kern_ttbr0) : "memory");
+    tlb_flush();
+
+    uart_puts("proc: exited code=");
+    uart_putdec(g_user_exit_code);
+    uart_puts(", ttbr0 restored\r\n");
+
+    page_free(&gen_head, code, &gen_free_cnt, &gen_total,
+              STACK_TOP_PA, DMA_POOL_BASE);
+    page_free(&gen_head, stk, &gen_free_cnt, &gen_total,
+              STACK_TOP_PA, DMA_POOL_BASE);
+    page_free(&gen_head, tl1, &gen_free_cnt, &gen_total,
+              STACK_TOP_PA, DMA_POOL_BASE);
+    page_free(&gen_head, tl2, &gen_free_cnt, &gen_total,
+              STACK_TOP_PA, DMA_POOL_BASE);
+    page_free(&gen_head, tl3, &gen_free_cnt, &gen_total,
+              STACK_TOP_PA, DMA_POOL_BASE);
+}
+
 static void exec_line(const char *line)
 {
     line = skip_spaces(line);
@@ -1540,6 +1623,11 @@ static void exec_line(const char *line)
         cmd_stest();
         return;
     }
+    if (line[0] == 'p' && line[1] == 'r' && line[2] == 'o' && line[3] == 'c'
+        && (line[4] == '\0' || line[4] == ' ')) {
+        cmd_proc();
+        return;
+    }
     if (line[0] == 'e' && line[1] == 'c' && line[2] == 'h' && line[3] == 'o'
         && (line[4] == '\0' || line[4] == ' ')) {
         cmd_echo(skip_spaces(line + 4));
@@ -1581,7 +1669,7 @@ void kernel_main(void)
 
     /* v0.10：内核堆——从通用池划 2MB，kmalloc/kfree 就位 */
     kheap_init();
-    uart_puts("v0.16 shell online, type 'help' (IRQ/MMU/L2/PMM/kheap/peek/sync/user/highva/slab on)\n");
+    uart_puts("v0.17 shell online, type 'help' (IRQ/MMU/L2/PMM/kheap/peek/sync/user/highva/slab/proc on)\n");
 
     for (;;) {
         uart_puts("xhg> ");
