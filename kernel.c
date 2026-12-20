@@ -131,13 +131,14 @@ static void cmd_help(void)
     uart_puts("commands: help, ver, hva, echo <text>, uptime, mmu, l2, pmem,\r\n");
     uart_puts("          palloc [dma], pfree <hex> [dma], ptest,\r\n");
     uart_puts("          kmalloc <bytes>, kfree <hex>, kheap, ktest,\r\n");
+    uart_puts("          stest, slab, clear\r\n");
     uart_puts("          peek <hex>, poke <hex> <hex>, rotest, user,\r\n");
     uart_puts("          clear\r\n");
 }
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.15-highva (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
+    uart_puts("XHG OS ARM64 v0.16-slab (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
 }
 
 /* v0.15：高地址映射布局速览 */
@@ -934,6 +935,290 @@ done:
     return;
 }
 
+/* ---- v0.16：slab 对象池（定长对象快速路径）----
+ * 每张 slab = 通用池 1 页（4KB），页头 struct slab，其后切定长对象；
+ * 空闲对象首 8 字节存 next（侵入式单链，同 PMM/kheap 手法），
+ * 归还时对象体毒化 0xA5，再分配时校验——空闲期间被写即报 use-after-free。
+ * 两条链：partial（有空位）/ full（无空位）；slab 全空即刻还页给 PMM。
+ * 对象 → slab 反查：slab 页来自 PMM 天然 4K 对齐，PA 恒等映射下页掩码即得。
+ */
+#define SLAB_POISON     0xA5
+
+struct slab {
+    struct slab *next;      /* cache 链表（partial/full） */
+    void *freelist;         /* 本页空闲对象栈顶 */
+    unsigned long free_cnt;
+};                          /* 24 字节，对象区从 32 字节处开始（16 对齐） */
+
+struct slab_cache {
+    unsigned long obj_size;      /* 16 对齐后 */
+    unsigned long objs_per_slab;
+    struct slab *partial;
+    struct slab *full;
+    unsigned long slabs;         /* 当前持有页数 */
+    unsigned long in_use;        /* 借出对象数 */
+    unsigned long peak;          /* 借出峰值 */
+    unsigned long uaf_hits;      /* 毒化校验命中次数 */
+};
+
+static void slab_cache_init(struct slab_cache *c, unsigned long obj_size)
+{
+    obj_size = (obj_size + KALIGN - 1) & ~(KALIGN - 1);
+    if (obj_size < KMIN_PAYLOAD)
+        obj_size = KMIN_PAYLOAD;
+    c->obj_size = obj_size;
+    c->objs_per_slab = (PAGE_SIZE - 32UL) / obj_size;
+    c->partial = 0;
+    c->full = 0;
+    c->slabs = 0;
+    c->in_use = 0;
+    c->peak = 0;
+    c->uaf_hits = 0;
+}
+
+static void slab_poison(void *obj, unsigned long obj_size)
+{
+    unsigned char *p = (unsigned char *)obj;
+    for (unsigned long off = 8; off < obj_size; off++)
+        p[off] = SLAB_POISON;
+}
+
+static int slab_grow(struct slab_cache *c)
+{
+    struct slab *s = page_alloc(&gen_head, &gen_free_cnt);
+    if (s == 0)
+        return -1;
+    s->free_cnt = c->objs_per_slab;
+    s->freelist = 0;
+    unsigned char *obj = (unsigned char *)s + 32UL;
+    /* 从高地址向低地址入栈：弹出顺序 = 低地址优先（确定性复用） */
+    for (unsigned long i = c->objs_per_slab; i > 0; i--) {
+        void *o = obj + (i - 1) * c->obj_size;
+        slab_poison(o, c->obj_size);
+        *(void **)o = s->freelist;
+        s->freelist = o;
+    }
+    s->next = c->partial;
+    c->partial = s;
+    c->slabs++;
+    return 0;
+}
+
+static void *slab_alloc(struct slab_cache *c)
+{
+    if (c->partial == 0 && slab_grow(c) != 0)
+        return 0;
+    struct slab *s = c->partial;
+    void *o = s->freelist;
+    s->freelist = *(void **)o;
+    s->free_cnt--;
+
+    /* 毒化校验：空闲期对象体（首 8 字节 next 除外）被写 = use-after-free */
+    const unsigned char *p = (const unsigned char *)o;
+    for (unsigned long off = 8; off < c->obj_size; off++) {
+        if (p[off] != SLAB_POISON) {
+            c->uaf_hits++;
+            break;
+        }
+    }
+
+    if (s->free_cnt == 0) {           /* partial → full */
+        struct slab **pp = &c->partial;
+        while (*pp != s)
+            pp = &(*pp)->next;
+        *pp = s->next;
+        s->next = c->full;
+        c->full = s;
+    }
+    c->in_use++;
+    if (c->in_use > c->peak)
+        c->peak = c->in_use;
+    return o;
+}
+
+static int slab_free(struct slab_cache *c, void *obj)
+{
+    if (obj == 0 || ((unsigned long)obj & 15UL))
+        return -1;
+    struct slab *s = (struct slab *)((unsigned long)obj & ~(PAGE_SIZE - 1));
+    /* 防错归还：slab 必须在本 cache 的 partial/full 链上 */
+    struct slab **pp = &c->partial;
+    int on_partial = 1;
+    for (;;) {
+        if (*pp == 0) {
+            if (!on_partial) {
+                return -1;            /* 不是本 cache 的对象 */
+            }
+            pp = &c->full;
+            on_partial = 0;
+            continue;
+        }
+        if (*pp == s)
+            break;
+        pp = &(*pp)->next;
+    }
+    /* 从链上摘下（若将变空/变 partial 再挂回） */
+    *pp = s->next;
+
+    slab_poison(obj, c->obj_size);
+    *(void **)obj = s->freelist;
+    s->freelist = obj;
+    s->free_cnt++;
+    c->in_use--;
+
+    if (s->free_cnt == c->objs_per_slab) {   /* 全空 → 还页给 PMM */
+        c->slabs--;
+        page_free(&gen_head, (void *)s, &gen_free_cnt, &gen_total,
+                  STACK_TOP_PA, DMA_POOL_BASE);
+    } else if (on_partial) {
+        s->next = c->partial;
+        c->partial = s;
+    } else {                                  /* full → partial */
+        s->next = c->partial;
+        c->partial = s;
+    }
+    return 0;
+}
+
+#define STEST_MAX       128
+static struct slab_cache stest_cache;
+static void *stest_slots[STEST_MAX];
+static void *stest_slots2[STEST_MAX];
+
+static void cmd_slab(void)
+{
+    uart_puts("slab: obj=");
+    uart_putdec(stest_cache.obj_size);
+    uart_puts(" per_slab=");
+    uart_putdec(stest_cache.objs_per_slab);
+    uart_puts(" slabs=");
+    uart_putdec(stest_cache.slabs);
+    uart_puts(" in_use=");
+    uart_putdec(stest_cache.in_use);
+    uart_puts(" peak=");
+    uart_putdec(stest_cache.peak);
+    uart_puts(" uaf_hits=");
+    uart_putdec(stest_cache.uaf_hits);
+    uart_puts("\r\n");
+}
+
+static void cmd_stest(void)
+{
+    slab_cache_init(&stest_cache, 120);
+    uart_puts("stest: obj=120->");
+    uart_putdec(stest_cache.obj_size);
+    uart_puts(" per_slab=");
+    uart_putdec(stest_cache.objs_per_slab);
+    uart_puts("\r\n");
+
+    unsigned long gen_before = gen_free_cnt;
+    unsigned long n = stest_cache.objs_per_slab * 2 + 3;   /* 跨 3 张 slab */
+    if (n > STEST_MAX) {
+        uart_puts("stest: n exceeds slots\r\n");
+        return;
+    }
+    int ok = 1;
+
+    /* pass1：全拿空（3 张 slab），写图案，查统计 */
+    for (unsigned long i = 0; i < n; i++) {
+        void *o = slab_alloc(&stest_cache);
+        if (o == 0) {
+            uart_puts("stest: alloc failed\r\n");
+            return;
+        }
+        stest_slots[i] = o;
+        *(unsigned long *)o = 0x510B0B5UL ^ i;
+        *((unsigned char *)o + stest_cache.obj_size - 1)
+            = (unsigned char)(0x5AU ^ i);
+    }
+    if (stest_cache.slabs != 3 || stest_cache.in_use != n
+        || stest_cache.peak != n || stest_cache.uaf_hits != 0) {
+        uart_puts("stest: pass1 stats wrong\r\n");
+        ok = 0;
+    }
+
+    /* pass2：同页 LIFO 复用——还了立刻拿，应拿回同一块 */
+    void *a = stest_slots[0];
+    if (slab_free(&stest_cache, a) != 0) {
+        uart_puts("stest: free rejected valid object\r\n");
+        ok = 0;
+    }
+    void *b = slab_alloc(&stest_cache);
+    if (b != a) {
+        uart_puts("stest: LIFO reuse broken\r\n");
+        ok = 0;
+    }
+    stest_slots[0] = b;
+
+    /* pass3：全归还 → 页全退回 PMM → 再拿一轮，地址必须都在原集合内 */
+    for (unsigned long i = n; i > 0; i--)
+        if (slab_free(&stest_cache, stest_slots[i - 1]) != 0)
+            ok = 0;
+    if (stest_cache.slabs != 0 || stest_cache.in_use != 0
+        || gen_free_cnt != gen_before) {
+        uart_puts("stest: pages not returned to PMM\r\n");
+        ok = 0;
+    }
+    for (unsigned long i = 0; i < n; i++) {
+        void *o = slab_alloc(&stest_cache);
+        if (o == 0) {
+            uart_puts("stest: realloc failed\r\n");
+            return;
+        }
+        stest_slots2[i] = o;
+        int found = 0;
+        for (unsigned long j = 0; j < n; j++)
+            if (stest_slots[j] == o) {
+                stest_slots[j] = 0;       /* 防重复命中 */
+                found = 1;
+                break;
+            }
+        if (!found) {
+            uart_puts("stest: foreign address in reuse set\r\n");
+            ok = 0;
+        }
+        *(unsigned long *)o = 0x510B0B5UL ^ i;
+    }
+    for (unsigned long i = n; i > 0; i--)
+        if (slab_free(&stest_cache, stest_slots2[i - 1]) != 0)
+            ok = 0;
+
+    /* pass4：use-after-free 探针——归还后写对象体，再分配应命中毒化校验。
+     * 先借一个占位对象防 slab 全空被整页退还 PMM（重 grow 会重新毒化，
+     * 探针就打不中了）；保持 slab 在 partial 链上才能复现悬垂写。 */
+    void *guard = slab_alloc(&stest_cache);
+    void *o = slab_alloc(&stest_cache);
+    if (guard == 0 || o == 0 || slab_free(&stest_cache, o) != 0) {
+        uart_puts("stest: uaf probe alloc/free failed\r\n");
+        ok = 0;
+    } else {
+        *(unsigned long *)((char *)o + 16) = 0xDEADBEEFUL;   /* 模拟悬垂写 */
+        void *p = slab_alloc(&stest_cache);
+        if (p != o || stest_cache.uaf_hits != 1) {
+            uart_puts("stest: uaf detector missed\r\n");
+            ok = 0;
+        }
+        if (p != 0)
+            slab_free(&stest_cache, p);
+        slab_free(&stest_cache, guard);
+    }
+
+    /* 终检：账面清零、页全还 */
+    if (stest_cache.slabs != 0 || stest_cache.in_use != 0
+        || gen_free_cnt != gen_before) {
+        uart_puts("stest: leak detected\r\n");
+        ok = 0;
+    }
+    uart_puts("stest: n=");
+    uart_putdec(n);
+    uart_puts(" slabs=0 in_use=0 gen_restored=");
+    uart_putdec(gen_free_cnt == gen_before);
+    uart_puts(" uaf_hits=");
+    uart_putdec(stest_cache.uaf_hits);
+    uart_puts(ok ? "  ALL OK" : "  FAIL");
+    uart_puts("\r\n");
+}
+
 /* ---- v0.12：shell 内存读写（peek/poke）----
  * peek <hex>：读 8 字节并回显（限已映射区间 0-0x48000000，越界拒绝防中止风暴）；
  * poke <hex> <hex>：写 8 字节（限 RAM 0x40000000-0x48000000 且 8 对齐，
@@ -1245,6 +1530,16 @@ static void exec_line(const char *line)
         cmd_poke(line + 4);
         return;
     }
+    if (line[0] == 's' && line[1] == 'l' && line[2] == 'a' && line[3] == 'b'
+        && (line[4] == '\0' || line[4] == ' ')) {
+        cmd_slab();
+        return;
+    }
+    if (line[0] == 's' && line[1] == 't' && line[2] == 'e' && line[3] == 's'
+        && line[4] == 't' && (line[5] == '\0' || line[5] == ' ')) {
+        cmd_stest();
+        return;
+    }
     if (line[0] == 'e' && line[1] == 'c' && line[2] == 'h' && line[3] == 'o'
         && (line[4] == '\0' || line[4] == ' ')) {
         cmd_echo(skip_spaces(line + 4));
@@ -1286,7 +1581,7 @@ void kernel_main(void)
 
     /* v0.10：内核堆——从通用池划 2MB，kmalloc/kfree 就位 */
     kheap_init();
-    uart_puts("v0.15 shell online, type 'help' (IRQ/MMU/L2/PMM/kheap/peek/sync/user/highva on)\n");
+    uart_puts("v0.16 shell online, type 'help' (IRQ/MMU/L2/PMM/kheap/peek/sync/user/highva/slab on)\n");
 
     for (;;) {
         uart_puts("xhg> ");
