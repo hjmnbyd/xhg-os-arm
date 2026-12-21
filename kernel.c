@@ -38,6 +38,8 @@ extern char user_a[];                 /* v0.19：调度演示进程 A/B 代码�
 extern char user_a_end[];
 extern char user_b[];
 extern char user_b_end[];
+extern char user_c[];                 /* v0.22：调度演示进程 C */
+extern char user_c_end[];
 extern char user_bw[];                /* v0.20：坏指针写测试进程 */
 extern char user_bw_end[];
 
@@ -78,7 +80,7 @@ struct exc_frame {
  * 每进程保存完整异常帧（x0-x30/ELR/SPSR）+ SP_EL0；tick 打进 EL0 时
  * 存现场、切 TTBR0、换帧 eret 进另一进程。只认 EL0 现场（spsr.M=0）
  * 防止内核态收 tick 时误切换。 */
-#define SCHED_NPROC 2
+#define SCHED_NPROC 3
 enum proc_state { PROC_IDLE = 0, PROC_READY, PROC_RUNNING, PROC_DONE };
 struct sched_proc {
     unsigned long ttbr0;          /* 进程 L1 表 PA */
@@ -195,7 +197,7 @@ static void cmd_help(void)
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.21-psstat (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
+    uart_puts("XHG OS ARM64 v0.22-sched3 (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
 }
 
 /* v0.15：高地址映射布局速览 */
@@ -1745,7 +1747,7 @@ static void frame_copy(struct exc_frame *dst, const struct exc_frame *src)
 
 static void sched_switch_to(struct sched_proc *np, struct exc_frame *f)
 {
-    g_sched_cur = (np == &g_sched[0]) ? 0 : 1;
+    g_sched_cur = (int)(np - g_sched);    /* v0.22：槽位下标，勿用 0/1 二分硬编码 */
     np->state = PROC_RUNNING;
     np->ctx_switches++;                   /* v0.21：切入计数 */
     frame_copy(f, &np->frame);            /* 装对方现场到当前异常帧 */
@@ -1754,24 +1756,40 @@ static void sched_switch_to(struct sched_proc *np, struct exc_frame *f)
     tlb_flush();
 }
 
+/* v0.22：从当前槽位的下一个开始环形找第一个 READY 进程，没有则返回空 */
+static struct sched_proc *sched_next_ready(void)
+{
+    for (int i = 1; i < SCHED_NPROC; i++) {
+        struct sched_proc *np
+            = &g_sched[(g_sched_cur + i) % SCHED_NPROC];
+        if (np->state == PROC_READY)
+            return np;
+    }
+    return (void *)0;
+}
+
 static void sched_tick_switch(struct exc_frame *f)
 {
     struct sched_proc *cur = &g_sched[g_sched_cur];
-    struct sched_proc *np = &g_sched[1 - g_sched_cur];
+    struct sched_proc *np = sched_next_ready();
 
     frame_copy(&cur->frame, f);           /* 存当前现场 */
     __asm__ volatile("mrs %0, sp_el0" : "=r"(cur->sp_el0));
-    cur->state = PROC_READY;
 
-    if (np->state == PROC_READY)
-        sched_switch_to(np, f);           /* 对方还活着才切 */
+    if (np) {
+        cur->state = PROC_READY;
+        sched_switch_to(np, f);           /* 有下一家才切 */
+    } else {
+        cur->state = PROC_RUNNING;        /* v0.22：幸存者继续占跑且保持 RUNNING，
+                                             否则后续 tick 不再记账 */
+    }
 }
 
 /* 进程退出/被杀后接力：有 READY 进程切过去返回 1，否则返回 0 收摊回内核 */
 static int sched_pick_next(struct exc_frame *f)
 {
-    struct sched_proc *np = &g_sched[1 - g_sched_cur];
-    if (np->state != PROC_READY)
+    struct sched_proc *np = sched_next_ready();
+    if (!np)
         return 0;
     sched_switch_to(np, f);
     return 1;
@@ -1781,8 +1799,9 @@ static void cmd_sched(void)
 {
     struct sched_proc *pa = &g_sched[0];
     struct sched_proc *pb = &g_sched[1];
+    struct sched_proc *pc = &g_sched[2];
 
-    pa->state = pb->state = PROC_IDLE;
+    pa->state = pb->state = pc->state = PROC_IDLE;
     if (proc_build(user_a, (unsigned long)(user_a_end - user_a), pa) != 0) {
         uart_puts("sched: palloc failed\r\n");
         return;
@@ -1792,8 +1811,14 @@ static void cmd_sched(void)
         proc_teardown(pa);
         return;
     }
+    if (proc_build(user_c, (unsigned long)(user_c_end - user_c), pc) != 0) {
+        uart_puts("sched: palloc failed\r\n");
+        proc_teardown(pa);
+        proc_teardown(pb);
+        return;
+    }
 
-    /* 首启帧：两个进程都从各自入口起跑（尚未跑过、无历史现场可装） */
+    /* 首启帧：各进程都从各自入口起跑（尚未跑过、无历史现场可装） */
     for (int i = 0; i < SCHED_NPROC; i++) {
         struct sched_proc *p = &g_sched[i];
         unsigned long *f = (unsigned long *)&p->frame;
@@ -1811,7 +1836,7 @@ static void cmd_sched(void)
     g_sched_mode = 1;
     g_sched_cur = -1;
     g_sched_done_target = (unsigned long)&&sched_done;
-    uart_puts("sched: A/B ready, 1s tick round-robin, 6 turns each\r\n");
+    uart_puts("sched: A/B/C ready, 1s tick round-robin, 6 turns each\r\n");
 
     unsigned long kern_ttbr0
         = (unsigned long)l1_table - KERNEL_VA_BASE;
@@ -1828,6 +1853,7 @@ sched_done:
     uart_puts("sched: all procs done, ttbr0 restored\r\n");
     proc_teardown(pa);
     proc_teardown(pb);
+    proc_teardown(pc);
     g_sched_mode = 0;
     g_sched_cur = -1;
 }

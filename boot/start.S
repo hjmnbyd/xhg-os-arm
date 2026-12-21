@@ -344,6 +344,39 @@ b_msg:
     .ascii "B\n"
 user_b_end:
 
+// ---- v0.22：第三个演示进程 C，与 A/B 同构：getpid 报到、6 轮打印+忙等、退出码=pid ----
+.align 2
+.global user_c
+.global user_c_end
+user_c:
+    mov  x0, #4               // SYS_getpid
+    svc  #0
+    mov  x19, x0              // x19 = pid
+    mov  x22, #0              // 轮次计数
+c_loop:
+    mov  x0, #3               // SYS_write
+    adr  x1, c_msg
+    mov  x2, #2
+    svc  #0
+    add  x22, x22, #1
+    cmp  x22, #6
+    b.ge c_done
+    mov  x20, #0
+    movz x21, #0x6500
+    movk x21, #0x1DCD, lsl #16 // x21 = 500,000,000
+c_wait:
+    add  x20, x20, #1
+    cmp  x20, x21
+    b.lt c_wait
+    b    c_loop
+c_done:
+    mov  x0, #1               // SYS_exit
+    mov  x1, x19              // 退出码 = pid
+    svc  #1
+c_msg:
+    .ascii "C\n"
+user_c_end:
+
 .ltorg
 
 // ---- 坏指针写测试（v0.20）：SYS_write 指向未映射 VA，验证 fixup 返回 EFAULT ----
