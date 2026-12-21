@@ -1,5 +1,61 @@
 # ARM 线交接日记
 
+## 2026-12-21 晚班（20-24 班）
+
+### 本班产出
+
+| 版本 | 内容 | 提交 | 标签 |
+|------|------|------|------|
+| v0.19 | 进程调度器：双用户进程共存，GICv2 虚拟定时器 1s tick 轮转抢占；完整异常帧 + SP_EL0 逐进程保存恢复（SP_EL0 不在异常帧内须单独存取）；TTBR0 切换；只认 EL0 现场（`f->spsr & 0xF == 0`）防内核态误切；进程退出/被杀自动接力，双退场回内核收摊；SYS_PUTCHAR=2；shell sched 命令 | 9b84bb5 | v0.19-sched |
+| v0.20 | 系统调用扩展 + copy fixup：SYS_WRITE=3（用户指针经 copy_from_user 安全拷贝，越界返回 64 位全 1 EFAULT）、SYS_GETPID=4（槽位+1）；g_abort_fixup 内核态中止修复（EC 0x20/0x21/0x22/0x24/0x25/0x2C 改 ELR 跳回）；user_bw 坏指针测试块 + shell badw | 601f87f | v0.20-syscall |
+| v0.21 | 进程自省：sched_proc 新增 ctx_switches/ticks_used；tick 归账当前 RUNNING 进程（无论是否触发切换）；sched_switch_to 统一切入计数（首启直切 A 单独计 1）；shell ps 命令打印 pid/state/ctx/ticks/exit | d8ac768 | v0.21-psstat |
+| v0.22 | 三进程轮转：SCHED_NPROC=3，新增 user_c；轮转选种改 sched_next_ready() 环形扫描（tick 抢占与退出接力共用）；修幸存者状态（无可切时保持 RUNNING，原误标 READY 致 tick 停止记账）；修 sched_switch_to 槽位下标 0/1 硬编码地雷（见踩坑 3） | 5464d3a | v0.22-sched3 |
+| v0.23 | 协作式让出：SYS_YIELD=5，svc 处理器直接调 sched_tick_switch 存现场切下一家，ELR 不动 eret 回 svc 下条；A/B/C 每轮打印后主动 yield，协作轮转 + tick 抢占混合；切换密度 ctx≈11 vs 纯 tick 的 5 | f6f8779 | v0.23-yield |
+| v0.24 | 页表遍历自省：shell walk \<hex va\>，按 VA 最高位自动选 TTBR0/TTBR1，逐级打印 L1/L2/L3 描述符与翻译结果（块给 PA+属性、页给 4KB PA）；表项 PA 经恒等映射直读；实测 UART 1GB 块/RAM 三级页/内核高 VA 三路全对 | 127020d | v0.24-walk |
+
+五版全部 QEMU 实测验收：sched/回归三连跑一致，每版全套回归全绿
+（unknown=0 panic=0，badw/user/proc/bad/rotest/ptest/ktest/stest/slab 全 OK），
+Release 均已挂（含实测数据与踩坑说明）。
+
+### 本班踩坑（重要，后来者必读）
+
+1. **数据标签后 .align 2 再犯**（老坑三犯）：start.S 新增 user_c 前的数据标签
+   必须 `.align 2`，否则链接后函数标签非 4 字节对齐，bl 进去即 PC 异常。
+   本班写 user_c 时主动带上，未再翻车——此坑已三犯，后来者新增任何
+   "数据在前、函数在后"的代码块一律先写 `.align 2`。
+2. **TCG 下忙等时长**：5 亿次循环（`movz x21,#0x6500; movk x21,#0x1DCD,lsl#16`）
+   在 TCG 下约 1 秒出头，1s tick 能稳定打断；短于这个量级 tick 进不来。
+3. **槽位下标硬编码地雷（v0.22 关键坑）**：`g_sched_cur = (np==&g_sched[0])?0:1`
+   是两槽位时代的写法，扩到 3 槽后切 C 被错标成 B——症状：C 独占 CPU 连跑、
+   B 替 C 退出（SYS_EXIT 按 g_sched_cur 找槽记账）、ps 里 pid=3 滞留 RUN。
+   改指针差值 `(int)(np - g_sched)` 修复。教训：扩容数组时全局搜
+   "对面槽位"式二分写法。
+4. **幸存者状态**：tick 切换时若无可切进程，当前进程必须保持 RUNNING；
+   原实现先置 READY 再判断，导致幸存者后续 tick 不再记账也不再尝试切换。
+5. **EFAULT 64 位坑**：`0xFFFFFFFFUL` 只有 32 位，AArch64 返回值约定用
+   `~(unsigned long)0`（64 位全 1）。
+6. **GCC 合并 fixup 出口**：copy_from_user 初版 `return 0; ufault: return len;`
+   写法被 GCC 把 fixup 块与正常出口合并，失败路径返回 0。正确写法：
+   预设失败值（`unsigned long ret = len;`）、正常路径 `ret = 0`、
+   两路汇合到 `ufault: g_abort_fixup=0; return ret;`。
+7. **stdin 管道关闭会提前杀 QEMU**：长测试须 `( printf ...; sleep N ) |` 延时
+   关输入，否则命令发完管道 EOF 即 QEMU 退出。
+8. **三进程演示时序参照**：A/B/C 交替、退出码 1/2/3、ps 三槽位全 DONE；
+   ctx/ticks 有 ±1~2 抖动（忙等与 1s tick 边界竞态 + yield 混合），退出归属
+   恒定才是硬指标。
+
+### 下一班建议
+
+1. **优先级/多级反馈**：调度目前纯轮转，可加优先级字段（ps 已能展示），
+   tick 选种按优先级挑 READY。
+2. **SYS_READ / 用户态输入**：syscall 目前只有输出类，加读侧（UART 读经
+   copy_to_user 回用户）即可写真正的用户态交互程序。
+3. **COW/fork**：进程地址空间基建已齐（自建页表 + TTBR0 切换 + walk 可观测），
+   fork 只差复制页表 + COW 置 PTE 只读 + 写时杀 RO 中止改映射
+   （v0.13 的 g_ro_faults 路径可复用）。
+4. **walk 扩展**：加第二参数选表（当前自动按 VA 最高位），或支持
+   walk 用户进程表（sched 进行中无法从 shell 调用，需内核侧触发）。
+
 ## 2026-12-20 晚班（20-24 班，12-21 补档）
 
 > 补档说明：本班三版（v0.16~v0.18）全部 QEMU 实测验收并挂 Release，但交班时

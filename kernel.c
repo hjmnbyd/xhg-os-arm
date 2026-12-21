@@ -2152,7 +2152,7 @@ void kernel_main(void)
 
     /* v0.10：内核堆——从通用池划 2MB，kmalloc/kfree 就位 */
     kheap_init();
-    uart_puts("v0.20 shell online, type 'help' (IRQ/MMU/L2/PMM/kheap/peek/sync/user/highva/slab/proc/isolation/sched/syscall/copyfixup on)\n");
+    uart_puts("v0.24 shell online, type 'help' (IRQ/MMU/L2/PMM/kheap/peek/sync/user/highva/slab/proc/isolation/sched/syscall/copyfixup/psstat/yield/walk on)\n");
 
     for (;;) {
         uart_puts("xhg> ");
