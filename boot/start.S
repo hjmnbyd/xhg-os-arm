@@ -210,9 +210,10 @@ sync_panic:
     bl   uart_puts
     bl   hang
 
-// ---- IRQ 入口：保存现场 → C 处理器 → 恢复现场 → eret ----
+// ---- IRQ 入口：保存现场 → C 处理器（v0.19 起传帧指针供调度器切换）→ 恢复现场 → eret ----
 irq_entry:
     IRQ_SAVE
+    mov  x0, sp               // v0.19：帧指针，调度器据此保存/恢复现场
     bl   irq_handler
     IRQ_RESTORE
 
@@ -272,6 +273,69 @@ bad_msg2:
     .ascii "bad: SURVIVED (must not print)\n"
     .byte 0
 user_bad_end:
+
+.ltorg
+
+// ---- 调度演示进程（v0.19）：A/B 两个进程体，被 sched 命令各起一个 ----
+// 每轮 putchar 报到一次，再忙等约 0.6s（给 tick 留出抢占窗口）；
+// x19 计数跨抢占保存/恢复，跑满 6 轮后 SYS_exit。位置无关：adr 取址、不用字面量池。
+.align 2                   // 前面是 user_bad 的字符串数据，标签必须拉回 4 字节对齐
+.global user_a
+.global user_a_end
+user_a:
+    mov  x19, #0
+a_loop:
+    mov  x0, #2               // SYS_putchar
+    mov  x1, #65              // 'A'
+    svc  #0
+    mov  x0, #2
+    mov  x1, #10              // '\n'
+    svc  #0
+    add  x19, x19, #1
+    cmp  x19, #6
+    b.ge a_done
+    mov  x20, #0
+    movz x21, #0x6500
+    movk x21, #0x1DCD, lsl #16  // x21 = 500,000,000（TCG 下约 1.5-2s，保证 tick 能插进来）
+a_wait:
+    add  x20, x20, #1
+    cmp  x20, x21
+    b.lt a_wait
+    b    a_loop
+a_done:
+    mov  x0, #1               // SYS_exit
+    mov  x1, #0
+    svc  #1
+user_a_end:
+
+.align 2
+.global user_b
+.global user_b_end
+user_b:
+    mov  x19, #0
+b_loop:
+    mov  x0, #2
+    mov  x1, #66              // 'B'
+    svc  #0
+    mov  x0, #2
+    mov  x1, #10
+    svc  #0
+    add  x19, x19, #1
+    cmp  x19, #6
+    b.ge b_done
+    mov  x20, #0
+    movz x21, #0x6500
+    movk x21, #0x1DCD, lsl #16
+b_wait:
+    add  x20, x20, #1
+    cmp  x20, x21
+    b.lt b_wait
+    b    b_loop
+b_done:
+    mov  x0, #1
+    mov  x1, #0
+    svc  #1
+user_b_end:
 
 .ltorg
 

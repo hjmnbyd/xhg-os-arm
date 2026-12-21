@@ -34,6 +34,10 @@ extern char user_code[];
 extern char user_code_end[];
 extern char user_bad[];
 extern char user_bad_end[];
+extern char user_a[];                 /* v0.19：调度演示进程 A/B 代码块 */
+extern char user_a_end[];
+extern char user_b[];
+extern char user_b_end[];
 
 /* link.ld：栈顶（栈在 .bss 之后 16KB），分配器从其页对齐处向上。
  * v0.15：内核链接在高 VA（TTBR1 范围），VMA - LMA = KERNEL_VA_BASE；
@@ -48,8 +52,39 @@ extern char boot_l1[];        /* 早期一级表（start.S .bss），TTBR0/TTBR1
 /* v0.14：用户态系统调用号 */
 #define SYS_PRINT  0UL
 #define SYS_EXIT   1UL
+#define SYS_PUTCHAR 2UL              /* v0.19：单字符输出（调度演示用） */
 static volatile unsigned long g_user_exit_target;
 static volatile unsigned long g_user_exit_code;
+
+/* 帧布局与 start.S 的 IRQ_SAVE 一致：x0-x30(0-240) + 空洞(248) + ELR(256) + SPSR(264)
+ * （v0.19 从 sync_handler 一节上移到全局，调度器与异常处理共用） */
+struct exc_frame {
+    unsigned long x[31];      /* x0-x30，偏移 0-240 */
+    unsigned long pad;        /* 248：IRQ_SAVE 帧的空洞，占位对齐 */
+    unsigned long elr;        /* 256 */
+    unsigned long spsr;       /* 264 */
+};
+
+/* ---- v0.19：进程调度器——两个用户进程共存，1 秒 tick 轮转 ----
+ * 每进程保存完整异常帧（x0-x30/ELR/SPSR）+ SP_EL0；tick 打进 EL0 时
+ * 存现场、切 TTBR0、换帧 eret 进另一进程。只认 EL0 现场（spsr.M=0）
+ * 防止内核态收 tick 时误切换。 */
+#define SCHED_NPROC 2
+enum proc_state { PROC_IDLE = 0, PROC_READY, PROC_RUNNING, PROC_DONE };
+struct sched_proc {
+    unsigned long ttbr0;          /* 进程 L1 表 PA */
+    unsigned long sp_el0;         /* 用户 SP（异常帧不含，须单独存取） */
+    int state;
+    unsigned long exit_code;
+    void *pages[5];               /* code, stk, tl1, tl2, tl3 */
+    struct exc_frame frame;
+};
+static struct sched_proc g_sched[SCHED_NPROC];
+static int g_sched_cur = -1;      /* 正在跑的进程槽位，-1=内核态 */
+static int g_sched_mode = 0;      /* sched 命令进行中 */
+static volatile unsigned long g_sched_done_target;
+static void sched_tick_switch(struct exc_frame *f);   /* v0.19：tick 抢占切换 */
+static int sched_pick_next(struct exc_frame *f);      /* v0.19：进程退出后接力 */
 
 /* ---- GICv2（QEMU virt：GICD 0x08000000，GICC 0x08010000）---- */
 #define GICD_CTLR    (*(volatile unsigned int *)0x08000000)
@@ -75,8 +110,8 @@ static void gic_init(void)
     GICD_CTLR = 1;                /* GIC 分发器使能 */
 }
 
-/* 由 start.S 的 irq_entry 调用，返回后 eret */
-void irq_handler(void)
+/* 由 start.S 的 irq_entry 调用（v0.19 起传入帧指针），返回后 eret */
+void irq_handler(unsigned long frame_arg)
 {
     unsigned int iar = GICC_IAR;
     unsigned int id = iar & 0x3FF;
@@ -88,6 +123,14 @@ void irq_handler(void)
             uart_puts("[tick ");
             uart_putdec(g_ticks);
             uart_puts("s]\r\n");
+        }
+        /* v0.19：调度节拍——只在被打断的是用户进程（EL0 现场）时切换，
+         * 内核态收 tick 一律照旧处理，避免切走内核现场。 */
+        if (g_sched_mode && g_sched_cur >= 0
+            && g_sched[g_sched_cur].state == PROC_RUNNING) {
+            struct exc_frame *f = (struct exc_frame *)frame_arg;
+            if ((f->spsr & 0xFUL) == 0UL)
+                sched_tick_switch(f);
         }
     }
     GICC_EOIR = iar;                      /* 写 EOIR 结束中断 */
@@ -133,14 +176,14 @@ static void cmd_help(void)
     uart_puts("commands: help, ver, hva, echo <text>, uptime, mmu, l2, pmem,\r\n");
     uart_puts("          palloc [dma], pfree <hex> [dma], ptest,\r\n");
     uart_puts("          kmalloc <bytes>, kfree <hex>, kheap, ktest,\r\n");
-    uart_puts("          stest, slab, proc, bad, clear\r\n");
+    uart_puts("          stest, slab, proc, bad, sched, clear\r\n");
     uart_puts("          peek <hex>, poke <hex> <hex>, rotest, user,\r\n");
     uart_puts("          clear\r\n");
 }
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.18-isolation (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
+    uart_puts("XHG OS ARM64 v0.19-sched (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
 }
 
 /* v0.15：高地址映射布局速览 */
@@ -1274,14 +1317,6 @@ static void cmd_poke(const char *args)
 
 unsigned long g_ro_faults;
 
-/* 帧布局与 start.S 的 IRQ_SAVE 一致：x0-x30(0-240) + 空洞(248) + ELR(256) + SPSR(264) */
-struct exc_frame {
-    unsigned long x[31];      /* x0-x30，偏移 0-240 */
-    unsigned long pad;        /* 248：IRQ_SAVE 帧的空洞，占位对齐 */
-    unsigned long elr;        /* 256 */
-    unsigned long spsr;       /* 264 */
-};
-
 unsigned long sync_handler(unsigned long esr, unsigned long far,
                            unsigned long frame_arg)
 {
@@ -1295,9 +1330,29 @@ unsigned long sync_handler(unsigned long esr, unsigned long far,
             uart_puts("[user] ");
             uart_puts((const char *)f->x[1]);
             f->x[0] = 0;
+        } else if (f->x[0] == SYS_PUTCHAR) {
+            /* v0.19：单字符输出，调度演示进程报到用 */
+            uart_putc((unsigned int)f->x[1]);
+            f->x[0] = 0;
         } else if (f->x[0] == SYS_EXIT) {
-            g_user_exit_code = f->x[1];
-            f->elr = g_user_exit_target;   /* 直接回内核落点，不跳过 */
+            /* v0.19：调度模式下进程退出 → 标记 DONE，接力下一进程；
+             * 两个都退完才回内核落点。 */
+            if (g_sched_mode && (f->spsr & 0xFUL) == 0UL) {
+                struct sched_proc *p = &g_sched[g_sched_cur];
+                p->exit_code = f->x[1];
+                p->state = PROC_DONE;
+                uart_puts("\r\n[sched] proc ");
+                uart_putc((unsigned int)('A' + g_sched_cur));
+                uart_puts(" exited code=");
+                uart_putdec(f->x[1]);
+                uart_puts("\r\n");
+                if (sched_pick_next(f))
+                    return 0;          /* 已切进下一进程 */
+                f->elr = g_sched_done_target;
+            } else {
+                g_user_exit_code = f->x[1];
+                f->elr = g_user_exit_target;   /* 直接回内核落点，不跳过 */
+            }
             unsigned long daif;
             __asm__ volatile("mrs %0, daif" : "=r"(daif));
             f->spsr = 0x5UL | ((daif & 0xFUL) << 6);  /* EL1h + SPx */
@@ -1319,8 +1374,21 @@ unsigned long sync_handler(unsigned long esr, unsigned long far,
         uart_puts(" FAR=0x");
         uart_puthex64(far);
         uart_puts("\r\n");
-        g_user_exit_code = 0x100UL + ec;   /* 非正常退出码：256+EC */
-        f->elr = g_user_exit_target;
+        /* v0.19：调度模式下坏进程被杀 → 同退出路径接力/收摊 */
+        if (g_sched_mode) {
+            struct sched_proc *p = &g_sched[g_sched_cur];
+            p->exit_code = 0x100UL + ec;
+            p->state = PROC_DONE;
+            uart_puts("[sched] proc ");
+            uart_putc((unsigned int)('A' + g_sched_cur));
+            uart_puts(" killed\r\n");
+            if (sched_pick_next(f))
+                return 0;
+            f->elr = g_sched_done_target;
+        } else {
+            g_user_exit_code = 0x100UL + ec;   /* 非正常退出码：256+EC */
+            f->elr = g_user_exit_target;
+        }
         unsigned long daif;
         __asm__ volatile("mrs %0, daif" : "=r"(daif));
         f->spsr = 0x5UL | ((daif & 0xFUL) << 6);
@@ -1458,7 +1526,9 @@ resume:
 #define PROC_STACK_TOP  0x10200000UL
 #define PROC_STACK_VA   (PROC_STACK_TOP - PAGE_SIZE)
 
-static void proc_run(const char *blob, unsigned long blob_len)
+/* v0.19：建进程——分配五页、拷贝代码、建页表，填入 p；失败自清理返回 -1 */
+static int proc_build(const char *blob, unsigned long blob_len,
+                      struct sched_proc *p)
 {
     void *code = page_alloc(&gen_head, &gen_free_cnt);
     void *stk = page_alloc(&gen_head, &gen_free_cnt);
@@ -1466,8 +1536,12 @@ static void proc_run(const char *blob, unsigned long blob_len)
     void *tl2 = page_alloc(&gen_head, &gen_free_cnt);
     void *tl3 = page_alloc(&gen_head, &gen_free_cnt);
     if (!code || !stk || !tl1 || !tl2 || !tl3) {
-        uart_puts("proc: palloc failed\r\n");
-        return;
+        void *pages[5] = { code, stk, tl1, tl2, tl3 };
+        for (int i = 0; i < 5; i++)
+            if (pages[i])
+                page_free(&gen_head, pages[i], &gen_free_cnt, &gen_total,
+                          STACK_TOP_PA, DMA_POOL_BASE);
+        return -1;
     }
 
     for (unsigned long i = 0; i < blob_len; i++)
@@ -1494,16 +1568,45 @@ static void proc_run(const char *blob, unsigned long blob_len)
         = make_page((unsigned long)stk, ATTR_NORMAL) | (1UL << 6);
     p1[0] = ((unsigned long)tl2 & ~0xFFFUL) | 0x3UL;   /* L1[0]：低 VA 0-1GB */
 
+    p->pages[0] = code;
+    p->pages[1] = stk;
+    p->pages[2] = tl1;
+    p->pages[3] = tl2;
+    p->pages[4] = tl3;
+    p->ttbr0 = (unsigned long)tl1 & ~0xFFFUL;
+    return 0;
+}
+
+/* v0.19：拆进程——五页全还（须在内核恒等表上调用） */
+static void proc_teardown(struct sched_proc *p)
+{
+    for (int i = 0; i < 5; i++)
+        if (p->pages[i]) {
+            page_free(&gen_head, p->pages[i], &gen_free_cnt, &gen_total,
+                      STACK_TOP_PA, DMA_POOL_BASE);
+            p->pages[i] = 0;
+        }
+}
+
+static void proc_run(const char *blob, unsigned long blob_len)
+{
+    struct sched_proc p;
+    p.state = PROC_IDLE;
+    if (proc_build(blob, blob_len, &p) != 0) {
+        uart_puts("proc: palloc failed\r\n");
+        return;
+    }
+
     unsigned long kern_ttbr0
         = (unsigned long)l1_table - KERNEL_VA_BASE;    /* 内核恒等表 PA */
 
     uart_puts("proc: ttbr0 -> 0x");
-    uart_puthex64((unsigned long)tl1 & ~0xFFFUL);
+    uart_puthex64(p.ttbr0);
     uart_puts(", user code 0x");
     uart_puthex64(PROC_CODE_VA);
     uart_puts("\r\n");
 
-    __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"((unsigned long)tl1 & ~0xFFFUL) : "memory");
+    __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"(p.ttbr0) : "memory");
     tlb_flush();
 
     g_user_exit_target = (unsigned long)&&resume;
@@ -1517,16 +1620,7 @@ resume:
     uart_putdec(g_user_exit_code);
     uart_puts(", ttbr0 restored\r\n");
 
-    page_free(&gen_head, code, &gen_free_cnt, &gen_total,
-              STACK_TOP_PA, DMA_POOL_BASE);
-    page_free(&gen_head, stk, &gen_free_cnt, &gen_total,
-              STACK_TOP_PA, DMA_POOL_BASE);
-    page_free(&gen_head, tl1, &gen_free_cnt, &gen_total,
-              STACK_TOP_PA, DMA_POOL_BASE);
-    page_free(&gen_head, tl2, &gen_free_cnt, &gen_total,
-              STACK_TOP_PA, DMA_POOL_BASE);
-    page_free(&gen_head, tl3, &gen_free_cnt, &gen_total,
-              STACK_TOP_PA, DMA_POOL_BASE);
+    proc_teardown(&p);
 }
 
 static void cmd_proc(void)
@@ -1537,6 +1631,103 @@ static void cmd_proc(void)
 static void cmd_bad(void)
 {
     proc_run(user_bad, (unsigned long)(user_bad_end - user_bad));
+}
+
+/* ---- v0.19：调度器核心 ----
+ * tick 打进 EL0：存当前进程现场（含 SP_EL0——异常帧不含它，必须单独存取），
+ * 挑另一 READY 进程，换 TTBR0、装它的帧和 SP_EL0，eret 即落入对方用户态。
+ * 对方已退场则当前进程继续占跑。 */
+static void frame_copy(struct exc_frame *dst, const struct exc_frame *src)
+{
+    unsigned long *d = (unsigned long *)dst;
+    const unsigned long *s = (const unsigned long *)src;
+    for (unsigned long i = 0; i < sizeof(struct exc_frame) / 8; i++)
+        d[i] = s[i];
+}
+
+static void sched_switch_to(struct sched_proc *np, struct exc_frame *f)
+{
+    g_sched_cur = (np == &g_sched[0]) ? 0 : 1;
+    np->state = PROC_RUNNING;
+    frame_copy(f, &np->frame);            /* 装对方现场到当前异常帧 */
+    __asm__ volatile("msr sp_el0, %0" :: "r"(np->sp_el0) : "memory");
+    __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"(np->ttbr0) : "memory");
+    tlb_flush();
+}
+
+static void sched_tick_switch(struct exc_frame *f)
+{
+    struct sched_proc *cur = &g_sched[g_sched_cur];
+    struct sched_proc *np = &g_sched[1 - g_sched_cur];
+
+    frame_copy(&cur->frame, f);           /* 存当前现场 */
+    __asm__ volatile("mrs %0, sp_el0" : "=r"(cur->sp_el0));
+    cur->state = PROC_READY;
+
+    if (np->state == PROC_READY)
+        sched_switch_to(np, f);           /* 对方还活着才切 */
+}
+
+/* 进程退出/被杀后接力：有 READY 进程切过去返回 1，否则返回 0 收摊回内核 */
+static int sched_pick_next(struct exc_frame *f)
+{
+    struct sched_proc *np = &g_sched[1 - g_sched_cur];
+    if (np->state != PROC_READY)
+        return 0;
+    sched_switch_to(np, f);
+    return 1;
+}
+
+static void cmd_sched(void)
+{
+    struct sched_proc *pa = &g_sched[0];
+    struct sched_proc *pb = &g_sched[1];
+
+    pa->state = pb->state = PROC_IDLE;
+    if (proc_build(user_a, (unsigned long)(user_a_end - user_a), pa) != 0) {
+        uart_puts("sched: palloc failed\r\n");
+        return;
+    }
+    if (proc_build(user_b, (unsigned long)(user_b_end - user_b), pb) != 0) {
+        uart_puts("sched: palloc failed\r\n");
+        proc_teardown(pa);
+        return;
+    }
+
+    /* 首启帧：两个进程都从各自入口起跑（尚未跑过、无历史现场可装） */
+    for (int i = 0; i < SCHED_NPROC; i++) {
+        struct sched_proc *p = &g_sched[i];
+        unsigned long *f = (unsigned long *)&p->frame;
+        for (unsigned long k = 0; k < sizeof(struct exc_frame) / 8; k++)
+            f[k] = 0;
+        p->frame.elr = PROC_CODE_VA;      /* 各进程用户入口 */
+        p->frame.spsr = 0;                /* EL0t，DAIF 全清：用户态开中断 */
+        p->sp_el0 = PROC_STACK_TOP;
+        p->state = PROC_READY;
+    }
+
+    g_sched_mode = 1;
+    g_sched_cur = -1;
+    g_sched_done_target = (unsigned long)&&sched_done;
+    uart_puts("sched: A/B ready, 1s tick round-robin, 6 turns each\r\n");
+
+    unsigned long kern_ttbr0
+        = (unsigned long)l1_table - KERNEL_VA_BASE;
+    __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"(pa->ttbr0) : "memory");
+    tlb_flush();
+    g_sched_cur = 0;
+    pa->state = PROC_RUNNING;
+    user_launch(PROC_CODE_VA, PROC_STACK_TOP);
+
+sched_done:
+    /* 两进程都退场：先切回内核恒等表，再收摊 */
+    __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"(kern_ttbr0) : "memory");
+    tlb_flush();
+    uart_puts("sched: all procs done, ttbr0 restored\r\n");
+    proc_teardown(pa);
+    proc_teardown(pb);
+    g_sched_mode = 0;
+    g_sched_cur = -1;
 }
 
 static void exec_line(const char *line)
@@ -1664,6 +1855,11 @@ static void exec_line(const char *line)
         cmd_bad();
         return;
     }
+    if (line[0] == 's' && line[1] == 'c' && line[2] == 'h' && line[3] == 'e'
+        && line[4] == 'd' && (line[5] == '\0' || line[5] == ' ')) {
+        cmd_sched();
+        return;
+    }
     if (line[0] == 'e' && line[1] == 'c' && line[2] == 'h' && line[3] == 'o'
         && (line[4] == '\0' || line[4] == ' ')) {
         cmd_echo(skip_spaces(line + 4));
@@ -1705,7 +1901,7 @@ void kernel_main(void)
 
     /* v0.10：内核堆——从通用池划 2MB，kmalloc/kfree 就位 */
     kheap_init();
-    uart_puts("v0.18 shell online, type 'help' (IRQ/MMU/L2/PMM/kheap/peek/sync/user/highva/slab/proc/isolation on)\n");
+    uart_puts("v0.19 shell online, type 'help' (IRQ/MMU/L2/PMM/kheap/peek/sync/user/highva/slab/proc/isolation/sched on)\n");
 
     for (;;) {
         uart_puts("xhg> ");
