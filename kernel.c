@@ -192,13 +192,13 @@ static void cmd_help(void)
     uart_puts("          palloc [dma], pfree <hex> [dma], ptest,\r\n");
     uart_puts("          kmalloc <bytes>, kfree <hex>, kheap, ktest,\r\n");
     uart_puts("          stest, slab, proc, bad, badw, sched, ps, clear\r\n");
-    uart_puts("          peek <hex>, poke <hex> <hex>, rotest, user,\r\n");
-    uart_puts("          clear\r\n");
+    uart_puts("          peek <hex>, poke <hex> <hex>, walk <hex va>,\r\n");
+    uart_puts("          rotest, user, clear\r\n");
 }
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.23-yield (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
+    uart_puts("XHG OS ARM64 v0.24-walk (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
 }
 
 /* v0.15：高地址映射布局速览 */
@@ -1325,6 +1325,86 @@ static void cmd_poke(const char *args)
     uart_puts(" ok\r\n");
 }
 
+/* v0.24：页表遍历自省——walk <hex va>，按 VA 最高位选 TTBR0/TTBR1 表，
+ * 打印 L1/L2/L3 描述符与翻译结果。表项物理地址经恒等映射直读。 */
+static void cmd_walk(const char *args)
+{
+    const char *end;
+    unsigned long va = parse_hex(args, &end);
+    if (end == skip_spaces(args) || *end != '\0') {
+        uart_puts("usage: walk <hex va>\r\n");
+        return;
+    }
+
+    unsigned long ttbr0, ttbr1;
+    __asm__ volatile("mrs %0, ttbr0_el1" : "=r"(ttbr0));
+    __asm__ volatile("mrs %0, ttbr1_el1" : "=r"(ttbr1));
+    int high = (va >> 63) != 0;
+    unsigned long table_pa = high ? (ttbr1 & ~0xFFFUL)
+                                  : (ttbr0 & ~0xFFFUL);
+    uart_puts("walk va=0x");
+    uart_puthex64(va);
+    uart_puts(high ? " [TTBR1]\r\n" : " [TTBR0]\r\n");
+
+    /* L1（起始级，索引 va[38:30]）：块=01，表=11，无效=00 */
+    unsigned long i1 = (va >> 30) & 0x1FF;
+    unsigned long d1 = ((unsigned long *)table_pa)[i1];
+    uart_puts(" L1[");
+    uart_putdec(i1);
+    uart_puts("]=0x");
+    uart_puthex64(d1);
+    if ((d1 & 3UL) == 0UL) {
+        uart_puts("  invalid\r\n");
+        return;
+    }
+    if ((d1 & 3UL) == 1UL) {              /* 1GB 块 */
+        uart_puts("  1GB block -> PA=0x");
+        uart_puthex64(d1 & ~0x3FFFFFFFUL);
+        uart_puts(" attrs=0x");
+        uart_puthex64(d1 & 0xFFFUL);
+        uart_puts("\r\n");
+        return;
+    }
+
+    /* L2（索引 va[20:12] 上一级）：2MB 块或 L3 表 */
+    unsigned long i2 = (va >> 21) & 0x1FF;
+    unsigned long d2 = ((unsigned long *)(d1 & ~0xFFFUL))[i2];
+    uart_puts(" L2[");
+    uart_putdec(i2);
+    uart_puts("]=0x");
+    uart_puthex64(d2);
+    if ((d2 & 3UL) == 0UL) {
+        uart_puts("  invalid\r\n");
+        return;
+    }
+    if ((d2 & 3UL) == 1UL) {              /* 2MB 块 */
+        uart_puts("  2MB block -> PA=0x");
+        uart_puthex64(d2 & ~0x1FFFFFUL);
+        uart_puts(" attrs=0x");
+        uart_puthex64(d2 & 0xFFFUL);
+        uart_puts("\r\n");
+        return;
+    }
+
+    /* L3（索引 va[11:0] 上一级）：4KB 页 */
+    unsigned long i3 = (va >> 12) & 0x1FF;
+    unsigned long d3 = ((unsigned long *)(d2 & ~0xFFFUL))[i3];
+    uart_puts(" L3[");
+    uart_putdec(i3);
+    uart_puts("]=0x");
+    uart_puthex64(d3);
+    if ((d3 & 3UL) == 3UL) {
+        uart_puts("  4KB page -> PA=0x");
+        uart_puthex64(d3 & ~0xFFFUL);
+        uart_puts(" attrs=0x");
+        uart_puthex64(d3 & 0xFFFUL);
+    } else {
+        uart_puts("  invalid\r\n");
+        return;
+    }
+    uart_puts("\r\n");
+}
+
 /* ---- v0.13：同步异常恢复 + 只读页保护 ----
  * sync_handler 由 start.S 的 sync_entry 调用（完整现场已保存）：
  * 返回 0 = 跳过故障指令继续跑，非 0 = panic 停机。
@@ -2024,6 +2104,11 @@ static void exec_line(const char *line)
     }
     if (line[0] == 'p' && line[1] == 's' && line[2] == '\0') {
         cmd_ps();
+        return;
+    }
+    if (line[0] == 'w' && line[1] == 'a' && line[2] == 'l' && line[3] == 'k'
+        && line[4] == ' ') {
+        cmd_walk(skip_spaces(line + 5));
         return;
     }
     if (line[0] == 'e' && line[1] == 'c' && line[2] == 'h' && line[3] == 'o'
