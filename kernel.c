@@ -59,6 +59,7 @@ extern char boot_l1[];        /* 早期一级表（start.S .bss），TTBR0/TTBR1
 #define SYS_PUTCHAR 2UL              /* v0.19：单字符输出（调度演示用） */
 #define SYS_WRITE  3UL               /* v0.20：带用户指针校验的写串口 */
 #define SYS_GETPID 4UL               /* v0.20：取进程号（调度槽位+1） */
+#define SYS_YIELD  5UL               /* v0.23：协作式让出 CPU */
 static volatile unsigned long g_user_exit_target;
 static volatile unsigned long g_user_exit_code;
 
@@ -197,7 +198,7 @@ static void cmd_help(void)
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.22-sched3 (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
+    uart_puts("XHG OS ARM64 v0.23-yield (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
 }
 
 /* v0.15：高地址映射布局速览 */
@@ -1415,6 +1416,14 @@ unsigned long sync_handler(unsigned long esr, unsigned long far,
             /* v0.20：进程号 = 调度槽位+1；非调度单进程固定 1 */
             f->x[0] = (g_sched_mode && g_sched_cur >= 0)
                           ? (unsigned long)(g_sched_cur + 1) : 1UL;
+        } else if (f->x[0] == SYS_YIELD) {
+            /* v0.23：协作式让出——EL0 进程主动交出 CPU，切到下一个
+             * READY 进程；无下一家则原样返回继续跑。ELR 不动，
+             * eret 回到 svc 的下一条指令。 */
+            f->x[0] = 0;
+            if (g_sched_mode && g_sched_cur >= 0
+                && (f->spsr & 0xFUL) == 0UL)
+                sched_tick_switch(f);
         } else if (f->x[0] == SYS_EXIT) {
             /* v0.19：调度模式下进程退出 → 标记 DONE，接力下一进程；
              * 两个都退完才回内核落点。 */

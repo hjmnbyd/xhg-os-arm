@@ -293,6 +293,8 @@ a_loop:
     adr  x1, a_msg
     mov  x2, #2
     svc  #0
+    mov  x0, #5               // SYS_yield: yield between turns
+    svc  #0
     add  x22, x22, #1
     cmp  x22, #6
     b.ge a_done
@@ -324,6 +326,8 @@ b_loop:
     mov  x0, #3
     adr  x1, b_msg
     mov  x2, #2
+    svc  #0
+    mov  x0, #5               // SYS_yield: yield between turns
     svc  #0
     add  x22, x22, #1
     cmp  x22, #6
@@ -357,6 +361,8 @@ c_loop:
     mov  x0, #3               // SYS_write
     adr  x1, c_msg
     mov  x2, #2
+    svc  #0
+    mov  x0, #5               // SYS_yield: yield between turns
     svc  #0
     add  x22, x22, #1
     cmp  x22, #6
