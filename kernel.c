@@ -38,6 +38,8 @@ extern char user_a[];                 /* v0.19：调度演示进程 A/B 代码�
 extern char user_a_end[];
 extern char user_b[];
 extern char user_b_end[];
+extern char user_bw[];                /* v0.20：坏指针写测试进程 */
+extern char user_bw_end[];
 
 /* link.ld：栈顶（栈在 .bss 之后 16KB），分配器从其页对齐处向上。
  * v0.15：内核链接在高 VA（TTBR1 范围），VMA - LMA = KERNEL_VA_BASE；
@@ -53,8 +55,15 @@ extern char boot_l1[];        /* 早期一级表（start.S .bss），TTBR0/TTBR1
 #define SYS_PRINT  0UL
 #define SYS_EXIT   1UL
 #define SYS_PUTCHAR 2UL              /* v0.19：单字符输出（调度演示用） */
+#define SYS_WRITE  3UL               /* v0.20：带用户指针校验的写串口 */
+#define SYS_GETPID 4UL               /* v0.20：取进程号（调度槽位+1） */
 static volatile unsigned long g_user_exit_target;
 static volatile unsigned long g_user_exit_code;
+
+/* v0.20：内核态中止修复点——copy_to/from_user 拷用户指针前挂上修复地址，
+ * 越界触发内核态数据中止时 sync_handler 改 ELR 跳回去返回错误，
+ * 不 panic 不杀进程（经典 fixup 手法）。 */
+static volatile unsigned long g_abort_fixup;
 
 /* 帧布局与 start.S 的 IRQ_SAVE 一致：x0-x30(0-240) + 空洞(248) + ELR(256) + SPSR(264)
  * （v0.19 从 sync_handler 一节上移到全局，调度器与异常处理共用） */
@@ -176,14 +185,14 @@ static void cmd_help(void)
     uart_puts("commands: help, ver, hva, echo <text>, uptime, mmu, l2, pmem,\r\n");
     uart_puts("          palloc [dma], pfree <hex> [dma], ptest,\r\n");
     uart_puts("          kmalloc <bytes>, kfree <hex>, kheap, ktest,\r\n");
-    uart_puts("          stest, slab, proc, bad, sched, clear\r\n");
+    uart_puts("          stest, slab, proc, bad, badw, sched, clear\r\n");
     uart_puts("          peek <hex>, poke <hex> <hex>, rotest, user,\r\n");
     uart_puts("          clear\r\n");
 }
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.19-sched (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
+    uart_puts("XHG OS ARM64 v0.20-syscall (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
 }
 
 /* v0.15：高地址映射布局速览 */
@@ -1317,6 +1326,39 @@ static void cmd_poke(const char *args)
 
 unsigned long g_ro_faults;
 
+/* ---- v0.20：copy_to/from_user——内核↔用户数据搬运的安全封装 ----
+ * 拷贝前挂修复点，用户指针越界触发内核态数据中止时跳到 fault 落点，
+ * 返回未拷贝字节数（0=全部成功），不 panic 不杀进程。 */
+
+static unsigned long copy_from_user(unsigned char *kdst, unsigned long uva,
+                                    unsigned long len)
+{
+    /* ret 预设失败值：正常拷完清 0，fixup 跳进来时保持 len——
+     * 两条路汇合到同一出口，编译器不会把 fault 路径优化掉 */
+    unsigned long ret = len;
+    g_abort_fixup = (unsigned long)&&ufault;
+    for (unsigned long i = 0; i < len; i++)
+        kdst[i] = *(volatile unsigned char *)(uva + i);
+    ret = 0;                  /* 全部成功 */
+ufault:
+    g_abort_fixup = 0;
+    return ret;
+}
+
+__attribute__((unused))
+static unsigned long copy_to_user(unsigned long uva, const unsigned char *ksrc,
+                                  unsigned long len)
+{
+    unsigned long ret = len;
+    g_abort_fixup = (unsigned long)&&ufault;
+    for (unsigned long i = 0; i < len; i++)
+        *(volatile unsigned char *)(uva + i) = ksrc[i];
+    ret = 0;
+ufault:
+    g_abort_fixup = 0;
+    return ret;
+}
+
 unsigned long sync_handler(unsigned long esr, unsigned long far,
                            unsigned long frame_arg)
 {
@@ -1327,13 +1369,47 @@ unsigned long sync_handler(unsigned long esr, unsigned long far,
     if (ec == 0x15) {
         /* SVC from AArch64：用户态系统调用（v0.14） */
         if (f->x[0] == SYS_PRINT) {
-            uart_puts("[user] ");
-            uart_puts((const char *)f->x[1]);
-            f->x[0] = 0;
+            /* v0.20：改走安全拷贝，用户指针越界返回错误不再裸读 */
+            static char pbuf[128];
+            unsigned long len = 0;
+            while (len < sizeof pbuf - 1) {
+                if (copy_from_user((unsigned char *)pbuf + len,
+                                   f->x[1] + len, 1) != 0)
+                    break;
+                if (pbuf[len] == '\0')
+                    break;
+                len++;
+            }
+            pbuf[len] = '\0';
+            if (len == 0 && copy_from_user((unsigned char *)pbuf, f->x[1],
+                                           1) != 0) {
+                f->x[0] = 0xFFFFFFFFUL;        /* 指针整个踩空 */
+            } else {
+                uart_puts("[user] ");
+                uart_puts(pbuf);
+                f->x[0] = 0;
+            }
         } else if (f->x[0] == SYS_PUTCHAR) {
             /* v0.19：单字符输出，调度演示进程报到用 */
             uart_putc((unsigned int)f->x[1]);
             f->x[0] = 0;
+        } else if (f->x[0] == SYS_WRITE) {
+            /* v0.20：带用户指针校验的写串口 */
+            static char wbuf[128];
+            unsigned long len = f->x[2];
+            if (len > sizeof wbuf)
+                len = sizeof wbuf;
+            if (copy_from_user((unsigned char *)wbuf, f->x[1], len) == 0) {
+                for (unsigned long i = 0; i < len; i++)
+                    uart_putc((unsigned int)wbuf[i]);
+                f->x[0] = len;
+            } else {
+                f->x[0] = ~(unsigned long)0;   /* EFAULT：指针越界（64 位全 1） */
+            }
+        } else if (f->x[0] == SYS_GETPID) {
+            /* v0.20：进程号 = 调度槽位+1；非调度单进程固定 1 */
+            f->x[0] = (g_sched_mode && g_sched_cur >= 0)
+                          ? (unsigned long)(g_sched_cur + 1) : 1UL;
         } else if (f->x[0] == SYS_EXIT) {
             /* v0.19：调度模式下进程退出 → 标记 DONE，接力下一进程；
              * 两个都退完才回内核落点。 */
@@ -1389,6 +1465,19 @@ unsigned long sync_handler(unsigned long esr, unsigned long far,
             g_user_exit_code = 0x100UL + ec;   /* 非正常退出码：256+EC */
             f->elr = g_user_exit_target;
         }
+        unsigned long daif;
+        __asm__ volatile("mrs %0, daif" : "=r"(daif));
+        f->spsr = 0x5UL | ((daif & 0xFUL) << 6);
+        return 0;
+    }
+
+    /* v0.20：内核态中止修复——copy_to/from_user 拷用户指针越界时，
+     * 改 ELR 跳回拷贝函数的 fault 落点返回错误，不 panic。 */
+    if (g_abort_fixup
+        && (ec == 0x20 || ec == 0x21 || ec == 0x22 || ec == 0x24
+            || ec == 0x25 || ec == 0x2C)) {
+        f->elr = g_abort_fixup;
+        g_abort_fixup = 0;
         unsigned long daif;
         __asm__ volatile("mrs %0, daif" : "=r"(daif));
         f->spsr = 0x5UL | ((daif & 0xFUL) << 6);
@@ -1633,6 +1722,12 @@ static void cmd_bad(void)
     proc_run(user_bad, (unsigned long)(user_bad_end - user_bad));
 }
 
+/* v0.20：坏指针写测试——SYS_write 指向未映射 VA，fixup 返回 EFAULT，进程不死 */
+static void cmd_badw(void)
+{
+    proc_run(user_bw, (unsigned long)(user_bw_end - user_bw));
+}
+
 /* ---- v0.19：调度器核心 ----
  * tick 打进 EL0：存当前进程现场（含 SP_EL0——异常帧不含它，必须单独存取），
  * 挑另一 READY 进程，换 TTBR0、装它的帧和 SP_EL0，eret 即落入对方用户态。
@@ -1860,6 +1955,11 @@ static void exec_line(const char *line)
         cmd_sched();
         return;
     }
+    if (line[0] == 'b' && line[1] == 'a' && line[2] == 'd' && line[3] == 'w'
+        && (line[4] == '\0' || line[4] == ' ')) {
+        cmd_badw();
+        return;
+    }
     if (line[0] == 'e' && line[1] == 'c' && line[2] == 'h' && line[3] == 'o'
         && (line[4] == '\0' || line[4] == ' ')) {
         cmd_echo(skip_spaces(line + 4));
@@ -1901,7 +2001,7 @@ void kernel_main(void)
 
     /* v0.10：内核堆——从通用池划 2MB，kmalloc/kfree 就位 */
     kheap_init();
-    uart_puts("v0.19 shell online, type 'help' (IRQ/MMU/L2/PMM/kheap/peek/sync/user/highva/slab/proc/isolation/sched on)\n");
+    uart_puts("v0.20 shell online, type 'help' (IRQ/MMU/L2/PMM/kheap/peek/sync/user/highva/slab/proc/isolation/sched/syscall/copyfixup on)\n");
 
     for (;;) {
         uart_puts("xhg> ");

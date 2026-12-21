@@ -276,27 +276,29 @@ user_bad_end:
 
 .ltorg
 
-// ---- 调度演示进程（v0.19）：A/B 两个进程体，被 sched 命令各起一个 ----
-// 每轮 putchar 报到一次，再忙等约 0.6s（给 tick 留出抢占窗口）；
-// x19 计数跨抢占保存/恢复，跑满 6 轮后 SYS_exit。位置无关：adr 取址、不用字面量池。
+// ---- 调度演示进程（v0.19/v0.20）：A/B 两个进程体，被 sched 命令各起一个 ----
+// 开局 SYS_getpid 存 x19（跨抢占保存/恢复），每轮 SYS_write 报到一次，
+// 再忙等约 1.5-2s（给 tick 留出抢占窗口）；跑满 6 轮后以 pid 为退出码 SYS_exit。
+// 位置无关：adr 取址、不用字面量池。
 .align 2                   // 前面是 user_bad 的字符串数据，标签必须拉回 4 字节对齐
 .global user_a
 .global user_a_end
 user_a:
-    mov  x19, #0
+    mov  x0, #4               // SYS_getpid
+    svc  #0
+    mov  x19, x0              // x19 = pid
+    mov  x22, #0              // 轮次计数
 a_loop:
-    mov  x0, #2               // SYS_putchar
-    mov  x1, #65              // 'A'
+    mov  x0, #3               // SYS_write
+    adr  x1, a_msg
+    mov  x2, #2
     svc  #0
-    mov  x0, #2
-    mov  x1, #10              // '\n'
-    svc  #0
-    add  x19, x19, #1
-    cmp  x19, #6
+    add  x22, x22, #1
+    cmp  x22, #6
     b.ge a_done
     mov  x20, #0
     movz x21, #0x6500
-    movk x21, #0x1DCD, lsl #16  // x21 = 500,000,000（TCG 下约 1.5-2s，保证 tick 能插进来）
+    movk x21, #0x1DCD, lsl #16 // x21 = 500,000,000
 a_wait:
     add  x20, x20, #1
     cmp  x20, x21
@@ -304,24 +306,27 @@ a_wait:
     b    a_loop
 a_done:
     mov  x0, #1               // SYS_exit
-    mov  x1, #0
+    mov  x1, x19              // 退出码 = pid
     svc  #1
+a_msg:
+    .ascii "A\n"
 user_a_end:
 
 .align 2
 .global user_b
 .global user_b_end
 user_b:
-    mov  x19, #0
+    mov  x0, #4
+    svc  #0
+    mov  x19, x0
+    mov  x22, #0
 b_loop:
-    mov  x0, #2
-    mov  x1, #66              // 'B'
+    mov  x0, #3
+    adr  x1, b_msg
+    mov  x2, #2
     svc  #0
-    mov  x0, #2
-    mov  x1, #10
-    svc  #0
-    add  x19, x19, #1
-    cmp  x19, #6
+    add  x22, x22, #1
+    cmp  x22, #6
     b.ge b_done
     mov  x20, #0
     movz x21, #0x6500
@@ -333,9 +338,42 @@ b_wait:
     b    b_loop
 b_done:
     mov  x0, #1
+    mov  x1, x19
+    svc  #1
+b_msg:
+    .ascii "B\n"
+user_b_end:
+
+.ltorg
+
+// ---- 坏指针写测试（v0.20）：SYS_write 指向未映射 VA，验证 fixup 返回 EFAULT ----
+// 预期：系统调用返回 -1，进程不死，接着正常报到并以 0 退出。
+.align 2
+.global user_bw
+.global user_bw_end
+user_bw:
+    mov  x0, #3               // SYS_write
+    movz x1, #0x0000
+    movk x1, #0x3000, lsl #16 // 0x30000000：进程表未映射
+    mov  x2, #4
+    svc  #0                   // 应返回 -1（EFAULT）
+    cmn  x0, #1               // x0 == -1 ?
+    b.eq bw_ok
+    mov  x0, #1
+    mov  x1, #99              // 不该到这：EFAULT 没返回
+    svc  #1
+bw_ok:
+    mov  x0, #3
+    adr  x1, bw_msg
+    mov  x2, #15
+    svc  #0
+    mov  x0, #1
     mov  x1, #0
     svc  #1
-user_b_end:
+bw_msg:
+    .ascii "badw: survived\n"
+    .byte 0
+user_bw_end:
 
 .ltorg
 
