@@ -85,6 +85,8 @@ struct sched_proc {
     unsigned long sp_el0;         /* 用户 SP（异常帧不含，须单独存取） */
     int state;
     unsigned long exit_code;
+    unsigned long ctx_switches;   /* v0.21：被切入用户态的次数 */
+    unsigned long ticks_used;     /* v0.21：在跑时消耗的 tick 数 */
     void *pages[5];               /* code, stk, tl1, tl2, tl3 */
     struct exc_frame frame;
 };
@@ -138,6 +140,7 @@ void irq_handler(unsigned long frame_arg)
         if (g_sched_mode && g_sched_cur >= 0
             && g_sched[g_sched_cur].state == PROC_RUNNING) {
             struct exc_frame *f = (struct exc_frame *)frame_arg;
+            g_sched[g_sched_cur].ticks_used++;   /* v0.21：该 tick 归当前进程 */
             if ((f->spsr & 0xFUL) == 0UL)
                 sched_tick_switch(f);
         }
@@ -185,14 +188,14 @@ static void cmd_help(void)
     uart_puts("commands: help, ver, hva, echo <text>, uptime, mmu, l2, pmem,\r\n");
     uart_puts("          palloc [dma], pfree <hex> [dma], ptest,\r\n");
     uart_puts("          kmalloc <bytes>, kfree <hex>, kheap, ktest,\r\n");
-    uart_puts("          stest, slab, proc, bad, badw, sched, clear\r\n");
+    uart_puts("          stest, slab, proc, bad, badw, sched, ps, clear\r\n");
     uart_puts("          peek <hex>, poke <hex> <hex>, rotest, user,\r\n");
     uart_puts("          clear\r\n");
 }
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.20-syscall (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
+    uart_puts("XHG OS ARM64 v0.21-psstat (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
 }
 
 /* v0.15：高地址映射布局速览 */
@@ -1744,6 +1747,7 @@ static void sched_switch_to(struct sched_proc *np, struct exc_frame *f)
 {
     g_sched_cur = (np == &g_sched[0]) ? 0 : 1;
     np->state = PROC_RUNNING;
+    np->ctx_switches++;                   /* v0.21：切入计数 */
     frame_copy(f, &np->frame);            /* 装对方现场到当前异常帧 */
     __asm__ volatile("msr sp_el0, %0" :: "r"(np->sp_el0) : "memory");
     __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"(np->ttbr0) : "memory");
@@ -1799,7 +1803,10 @@ static void cmd_sched(void)
         p->frame.spsr = 0;                /* EL0t，DAIF 全清：用户态开中断 */
         p->sp_el0 = PROC_STACK_TOP;
         p->state = PROC_READY;
+        p->ctx_switches = 0;              /* v0.21：统计清零，A 首启单独计 1 */
+        p->ticks_used = 0;
     }
+    pa->ctx_switches = 1;                 /* v0.21：下面 user_launch 直接切入 A */
 
     g_sched_mode = 1;
     g_sched_cur = -1;
@@ -1823,6 +1830,26 @@ sched_done:
     proc_teardown(pb);
     g_sched_mode = 0;
     g_sched_cur = -1;
+}
+
+/* v0.21：进程自省——打印调度槽位统计（sched 结束后即上次运行的留存值） */
+static void cmd_ps(void)
+{
+    static const char *const st_name[] = { "IDLE", "READY", "RUN", "DONE" };
+    for (int i = 0; i < SCHED_NPROC; i++) {
+        struct sched_proc *p = &g_sched[i];
+        uart_puts("ps: pid=");
+        uart_putdec((unsigned long)(i + 1));
+        uart_puts(" state=");
+        uart_puts(st_name[p->state]);
+        uart_puts(" ctx=");
+        uart_putdec(p->ctx_switches);
+        uart_puts(" ticks=");
+        uart_putdec(p->ticks_used);
+        uart_puts(" exit=");
+        uart_putdec(p->exit_code);
+        uart_puts("\r\n");
+    }
 }
 
 static void exec_line(const char *line)
@@ -1958,6 +1985,10 @@ static void exec_line(const char *line)
     if (line[0] == 'b' && line[1] == 'a' && line[2] == 'd' && line[3] == 'w'
         && (line[4] == '\0' || line[4] == ' ')) {
         cmd_badw();
+        return;
+    }
+    if (line[0] == 'p' && line[1] == 's' && line[2] == '\0') {
+        cmd_ps();
         return;
     }
     if (line[0] == 'e' && line[1] == 'c' && line[2] == 'h' && line[3] == 'o'
