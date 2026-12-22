@@ -42,6 +42,8 @@ extern char user_c[];                 /* v0.22：调度演示进程 C */
 extern char user_c_end[];
 extern char user_bw[];                /* v0.20：坏指针写测试进程 */
 extern char user_bw_end[];
+extern char user_d[];                 /* v0.25：读入 demo 进程 */
+extern char user_d_end[];
 
 /* link.ld：栈顶（栈在 .bss 之后 16KB），分配器从其页对齐处向上。
  * v0.15：内核链接在高 VA（TTBR1 范围），VMA - LMA = KERNEL_VA_BASE；
@@ -60,6 +62,7 @@ extern char boot_l1[];        /* 早期一级表（start.S .bss），TTBR0/TTBR1
 #define SYS_WRITE  3UL               /* v0.20：带用户指针校验的写串口 */
 #define SYS_GETPID 4UL               /* v0.20：取进程号（调度槽位+1） */
 #define SYS_YIELD  5UL               /* v0.23：协作式让出 CPU */
+#define SYS_READ   6UL               /* v0.25：UART 读一行到用户缓冲 */
 static volatile unsigned long g_user_exit_target;
 static volatile unsigned long g_user_exit_code;
 
@@ -193,12 +196,12 @@ static void cmd_help(void)
     uart_puts("          kmalloc <bytes>, kfree <hex>, kheap, ktest,\r\n");
     uart_puts("          stest, slab, proc, bad, badw, sched, ps, clear\r\n");
     uart_puts("          peek <hex>, poke <hex> <hex>, walk <hex va>,\r\n");
-    uart_puts("          rotest, user, clear\r\n");
+    uart_puts("          rotest, user, ud, clear\r\n");
 }
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.24-walk (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
+    uart_puts("XHG OS ARM64 v0.25-read (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
 }
 
 /* v0.15：高地址映射布局速览 */
@@ -1504,6 +1507,29 @@ unsigned long sync_handler(unsigned long esr, unsigned long far,
             if (g_sched_mode && g_sched_cur >= 0
                 && (f->spsr & 0xFUL) == 0UL)
                 sched_tick_switch(f);
+        } else if (f->x[0] == SYS_READ) {
+            /* v0.25：UART 读一行到用户缓冲。逐字轮询；\r/\n 作行尾
+             *（转换后不存），其余字符 copy_to_user 回用户；缓冲满即停。
+             * 返回存下字节数，用户缓冲越界返回 EFAULT（64 位全 1）。 */
+            unsigned long ret = 0;
+            if (f->x[2] > 0) {
+                unsigned long got = 0;
+                while (got < f->x[2]) {
+                    unsigned int c = uart_getc() & 0xFF;
+                    uart_putc(c);                  /* 回显 */
+                    if (c == '\r' || c == '\n')
+                        break;                     /* 行尾：不存 */
+                    if (copy_to_user((unsigned long)f->x[1] + got,
+                                     (const unsigned char *)&c, 1) != 0) {
+                        ret = ~(unsigned long)0;   /* EFAULT */
+                        goto rd_done;
+                    }
+                    got++;
+                }
+                ret = got;
+            }
+rd_done:
+            f->x[0] = ret;
         } else if (f->x[0] == SYS_EXIT) {
             /* v0.19：调度模式下进程退出 → 标记 DONE，接力下一进程；
              * 两个都退完才回内核落点。 */
@@ -1743,12 +1769,14 @@ static int proc_build(const char *blob, unsigned long blob_len,
     for (unsigned long i = 0; i < 16; i++)
         p2[(0x08000000UL >> 21) + i] = make_block(0x08000000UL + i * (2UL << 20),
                                                   ATTR_DEVICE);
-    /* 用户区 L2[128] → L3：代码页 + 栈页，AP[2:1]=01 放开 EL0 */
+    /* 用户区 L2[128] → L3：代码页 + 栈页 */
     p2[PROC_CODE_VA >> 21] = ((unsigned long)tl3 & ~0xFFFUL) | 0x3UL;
     p3[(PROC_CODE_VA >> 12) & 0x1FF]
         = make_page((unsigned long)code, ATTR_NORMAL) | (1UL << 6);
+    /* v0.25 修法：栈页 AP[2:1]=00 全 RW——内核 SVC 现场/拷贝要以 EL1 读写，
+     * 01 只放行 EL0 会内核写撞权限中止（copy_to_user 伪报 EFAULT） */
     p3[(PROC_STACK_VA >> 12) & 0x1FF]
-        = make_page((unsigned long)stk, ATTR_NORMAL) | (1UL << 6);
+        = make_page((unsigned long)stk, ATTR_NORMAL);
     p1[0] = ((unsigned long)tl2 & ~0xFFFUL) | 0x3UL;   /* L1[0]：低 VA 0-1GB */
 
     p->pages[0] = code;
@@ -1820,6 +1848,13 @@ static void cmd_bad(void)
 static void cmd_badw(void)
 {
     proc_run(user_bw, (unsigned long)(user_bw_end - user_bw));
+}
+
+/* v0.25：读入 demo——用户态进程 D 打招呼、SYS_READ 读一行UART输入、
+ * SYS_WRITE 原样回显，验证读侧系统调用全链路。 */
+static void cmd_ud(void)
+{
+    proc_run(user_d, (unsigned long)(user_d_end - user_d));
 }
 
 /* ---- v0.19：调度器核心 ----
@@ -2100,6 +2135,11 @@ static void exec_line(const char *line)
     if (line[0] == 'b' && line[1] == 'a' && line[2] == 'd' && line[3] == 'w'
         && (line[4] == '\0' || line[4] == ' ')) {
         cmd_badw();
+        return;
+    }
+    if (line[0] == 'u' && line[1] == 'd'
+        && (line[2] == '\0' || line[2] == ' ')) {
+        cmd_ud();
         return;
     }
     if (line[0] == 'p' && line[1] == 's' && line[2] == '\0') {

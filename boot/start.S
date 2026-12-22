@@ -414,6 +414,49 @@ bw_msg:
     .byte 0
 user_bw_end:
 
+// ---- v0.25：读入 demo（user_d）——SYS_READ 读一行 UART 输入并回显，
+// 验证读侧系统调用全链路。位置无关：adr 取址、不用字面量池。
+.align 2
+.global user_d
+.global user_d_end
+user_d:
+    mov  x0, #3               // SYS_write
+    adr  x1, d_msg1
+    mov  x2, #18
+    svc  #0
+    mov  x0, #6               // SYS_read
+    movz x1, #0xF000
+    movk x1, #0x101F, lsl #16 // 0x101FF000：栈页底部缓冲（避开 SVC 帧）
+    mov  x2, #64
+    svc  #0
+    cmn  x0, #1               // x0 == -1（EFAULT）？
+    b.eq d_done
+    mov  x20, x0              // 读到的字节数
+    mov  x0, #3
+    adr  x1, d_msg2
+    mov  x2, #8
+    svc  #0
+    mov  x0, #3
+    movz x1, #0xF000
+    movk x1, #0x101F, lsl #16 // 回显缓冲内容
+    mov  x2, x20
+    svc  #0
+    mov  x0, #3
+    adr  x1, d_msg3
+    mov  x2, #2
+    svc  #0
+d_done:
+    mov  x0, #1               // SYS_exit
+    mov  x1, #0
+    svc  #1
+d_msg1:
+    .ascii "D: say something\r\n"
+d_msg2:
+    .ascii "D: got: "
+d_msg3:
+    .ascii "\r\n"
+user_d_end:
+
 .ltorg
 
 // ---- mmu_enable：x0=MAIR, x1=TCR, x2=TTBR0，装表后置 SCTLR.M 开 MMU ----
