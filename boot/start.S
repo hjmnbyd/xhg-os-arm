@@ -457,6 +457,85 @@ d_msg3:
     .ascii "\r\n"
 user_d_end:
 
+// ---- v0.26：fork demo（user_f）——父进程 F 先在栈底缓冲写魔法 0x1234，
+// SYS_FORK 克隆后：父读回应为原值（拷贝独立），子写 0x55 读回为自己副本。
+// 注意：报信用完 x2=9 后，fork 前必须重装缓冲 VA——svc 帧只保证恢复
+// 调 svc 当时的现场，fork 返回后 x2 还是 9（len 残留），不是缓冲指针。
+.align 2
+.global user_f
+.global user_f_end
+user_f:
+    movz x2, #0xF000
+    movk x2, #0x101F, lsl #16 // x2 = 0x101FF000：栈底缓冲
+    movz x1, #0x1234
+    movk x1, #0, lsl #16
+    str  x1, [x2]               // v0.26调试：第一条指令就写栈底缓冲
+    mov  x0, #3
+    adr  x1, f_msg_alive
+    mov  x2, #9
+    svc  #0                   // 先报到，证明 F 活着
+    mov  x0, #7                 // SYS_fork
+    movz x2, #0xF000            // 重装缓冲 VA：上条报信用 x2=9 传参，
+    movk x2, #0x101F, lsl #16   // svc 帧只恢复 svc 当时的现场，fork 返回后 x2 仍是 9
+    svc  #0
+    cmp  x0, #0
+    b.eq f_child
+    ldr  x1, [x2]               // 父：读回缓冲
+    movz x3, #0x1234
+    movk x3, #0, lsl #16
+    cmp  x1, x3
+    b.eq f_parent_ok
+    mov  x0, #3
+    adr  x1, f_msg_pb
+    mov  x2, #24
+    svc  #0
+    mov  x0, #1
+    mov  x1, #9
+    svc  #1
+f_parent_ok:
+    mov  x0, #3
+    adr  x1, f_msg_pok
+    mov  x2, #24
+    svc  #0
+    mov  x0, #1
+    mov  x1, #3
+    svc  #1
+f_child:
+    movz x1, #0x55
+    str  x1, [x2]               // 子：写自己的缓冲副本
+    ldr  x1, [x2]
+    movz x3, #0x55
+    cmp  x1, x3
+    b.eq f_child_ok
+    mov  x0, #3
+    adr  x1, f_msg_cb
+    mov  x2, #23
+    svc  #0
+    mov  x0, #1
+    mov  x1, #8
+    svc  #1
+f_child_ok:
+    mov  x0, #3
+    adr  x1, f_msg_cok
+    mov  x2, #23
+    svc  #0
+    mov  x0, #1
+    mov  x1, #7
+    svc  #1
+f_msg_alive:
+    .ascii "F: alive\r\n"
+f_msg_pok:
+    .ascii "F: parent: copy intact\r\n"
+f_msg_pb:
+    .ascii "F: parent: copy broken\r\n"
+f_msg_cok:
+    .ascii "F: child: own copy ok\r\n"
+f_msg_cb:
+    .ascii "F: child: copy broken\r\n"
+user_f_end:
+
+.ltorg
+
 .ltorg
 
 // ---- mmu_enable：x0=MAIR, x1=TCR, x2=TTBR0，装表后置 SCTLR.M 开 MMU ----

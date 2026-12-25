@@ -44,6 +44,8 @@ extern char user_bw[];                /* v0.20：坏指针写测试进程 */
 extern char user_bw_end[];
 extern char user_d[];                 /* v0.25：读入 demo 进程 */
 extern char user_d_end[];
+extern char user_f[];                 /* v0.26：fork demo 父进程 */
+extern char user_f_end[];
 
 /* link.ld：栈顶（栈在 .bss 之后 16KB），分配器从其页对齐处向上。
  * v0.15：内核链接在高 VA（TTBR1 范围），VMA - LMA = KERNEL_VA_BASE；
@@ -63,6 +65,9 @@ extern char boot_l1[];        /* 早期一级表（start.S .bss），TTBR0/TTBR1
 #define SYS_GETPID 4UL               /* v0.20：取进程号（调度槽位+1） */
 #define SYS_YIELD  5UL               /* v0.23：协作式让出 CPU */
 #define SYS_READ   6UL               /* v0.25：UART 读一行到用户缓冲 */
+#define SYS_FORK 7UL               /* v0.26：克隆当前进程（页表+页内容拷贝） */
+#define PROC_STACK_VA  0x101FF000UL  /* v0.26：COW 裁决用（PROC_STACK_TOP-页，
+                                       * 与下方 PROC_STACK_TOP 派生一致） */
 static volatile unsigned long g_user_exit_target;
 static volatile unsigned long g_user_exit_code;
 
@@ -84,7 +89,7 @@ struct exc_frame {
  * 每进程保存完整异常帧（x0-x30/ELR/SPSR）+ SP_EL0；tick 打进 EL0 时
  * 存现场、切 TTBR0、换帧 eret 进另一进程。只认 EL0 现场（spsr.M=0）
  * 防止内核态收 tick 时误切换。 */
-#define SCHED_NPROC 3
+#define SCHED_NPROC 4
 enum proc_state { PROC_IDLE = 0, PROC_READY, PROC_RUNNING, PROC_DONE };
 struct sched_proc {
     unsigned long ttbr0;          /* 进程 L1 表 PA */
@@ -93,6 +98,7 @@ struct sched_proc {
     unsigned long exit_code;
     unsigned long ctx_switches;   /* v0.21：被切入用户态的次数 */
     unsigned long ticks_used;     /* v0.21：在跑时消耗的 tick 数 */
+    unsigned long code_len;       /* v0.26：代码页字节数（fork 克隆用） */
     void *pages[5];               /* code, stk, tl1, tl2, tl3 */
     struct exc_frame frame;
 };
@@ -101,6 +107,10 @@ static int g_sched_cur = -1;      /* 正在跑的进程槽位，-1=内核态 */
 static int g_sched_mode = 0;      /* sched 命令进行中 */
 static volatile unsigned long g_sched_done_target;
 static void sched_tick_switch(struct exc_frame *f);   /* v0.19：tick 抢占切换 */
+static void sched_switch_to(struct sched_proc *np, struct exc_frame *f);
+static void frame_copy(struct exc_frame *dst, const struct exc_frame *src);
+static int clone_proc(struct sched_proc *np, struct exc_frame *ff);  /* v0.26：fork 克隆 */
+static void tlb_flush(void);   /* v0.26：COW 裁决里要刷表，原型先声明 */
 static int sched_pick_next(struct exc_frame *f);      /* v0.19：进程退出后接力 */
 
 /* ---- GICv2（QEMU virt：GICD 0x08000000，GICC 0x08010000）---- */
@@ -196,12 +206,12 @@ static void cmd_help(void)
     uart_puts("          kmalloc <bytes>, kfree <hex>, kheap, ktest,\r\n");
     uart_puts("          stest, slab, proc, bad, badw, sched, ps, clear\r\n");
     uart_puts("          peek <hex>, poke <hex> <hex>, walk <hex va>,\r\n");
-    uart_puts("          rotest, user, ud, clear\r\n");
+    uart_puts("          rotest, user, ud, fork, clear\r\n");
 }
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.25-read (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
+    uart_puts("XHG OS ARM64 v0.26-fork (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
 }
 
 /* v0.15：高地址映射布局速览 */
@@ -1414,6 +1424,7 @@ static void cmd_walk(const char *args)
  * 目前只接宽数据中止的权限错误（RO 页写入）；其余一律 panic。 */
 
 unsigned long g_ro_faults;
+unsigned long g_cow_faults;   /* v0.26：fork COW 写时复制拦护次数 */
 
 /* ---- v0.20：copy_to/from_user——内核↔用户数据搬运的安全封装 ----
  * 拷贝前挂修复点，用户指针越界触发内核态数据中止时跳到 fault 落点，
@@ -1530,6 +1541,33 @@ unsigned long sync_handler(unsigned long esr, unsigned long far,
             }
 rd_done:
             f->x[0] = ret;
+        } else if (f->x[0] == SYS_FORK) {
+            /* v0.26：fork——克隆当前进程到空闲槽位。父进程拿子 pid 继续跑，
+             * 子进程 x0=0 立即起跑（同一 ELR，自己的 SP_EL0/TTBR0）。
+             * 非调度模式或内核态调用返回 EFAULT。 */
+            int slot = -1;
+            if (g_sched_mode && (f->spsr & 0xFUL) == 0UL) {
+                for (int i = 0; i < SCHED_NPROC; i++)
+                    if (g_sched[i].state == PROC_IDLE) {
+                        slot = i;
+                        break;
+                    }
+            }
+            /* v0.26 修法：先清 0 再克隆——clone_proc 拷ff 装子帧，
+             * 子帧的 fork 返回值必须是 0；父帧事后单独装 pid */
+            f->x[0] = 0;                               /* 子进程：返回 0 */
+            if (slot < 0 || clone_proc(&g_sched[slot], f) != 0) {
+                f->x[0] = ~(unsigned long)0;
+            } else {
+                struct sched_proc *np = &g_sched[slot];
+                int cur = g_sched_cur;
+                frame_copy(&g_sched[cur].frame, f);
+                g_sched[cur].frame.x[0] = (unsigned long)(slot + 1);  /* 父进程：子 pid */
+                __asm__ volatile("mrs %0, sp_el0" : "=r"(g_sched[cur].sp_el0));
+                g_sched[cur].state = PROC_READY;
+                f->x[0] = 0;
+                sched_switch_to(np, f);
+            }
         } else if (f->x[0] == SYS_EXIT) {
             /* v0.19：调度模式下进程退出 → 标记 DONE，接力下一进程；
              * 两个都退完才回内核落点。 */
@@ -1556,6 +1594,40 @@ rd_done:
             f->x[0] = 0xFFFFFFFFUL;        /* 未知调用号 */
         }
         return 0;
+    }
+
+    /* v0.26：COW 裁决前置——子进程写克隆栈页（RO 拦护）产生 EL0 数据中止
+     * （EC=0x24），而 EL0 隔离杀进程的判定在下方先match，必须先裁：
+     * 只有子栈 VA 范围的权限类中止才走 COW，其余照旧杀。 */
+    if (g_sched_mode && g_sched_cur >= 0
+        && (ec == 0x24 || ec == 0x25) && (dfsc & 0x3C) == 0x0C
+        && far >= PROC_STACK_VA && far < PROC_STACK_VA + 0x1000UL) {
+        struct sched_proc *cp = &g_sched[g_sched_cur];
+        /* 裁决全程切内核恒等表——palloc 元数据与子 tl3 都是 PA 指针，
+         * 子表不映，留在子表必翻译中止（克隆同律） */
+        unsigned long child_ttbr0, kern_ttbr0;
+        __asm__ volatile("mrs %0, ttbr0_el1" : "=r"(child_ttbr0));
+        kern_ttbr0 = (unsigned long)l1_table - KERNEL_VA_BASE;
+        __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"(kern_ttbr0));
+        tlb_flush();
+        void *np_page = page_alloc(&gen_head, &gen_free_cnt);
+        if (np_page) {
+            unsigned long *old = (unsigned long *)cp->pages[1];
+            unsigned long *nw = (unsigned long *)np_page;
+            for (int i = 0; i < 512; i++) nw[i] = old[i];
+            unsigned long *tl3 = (unsigned long *)cp->pages[4];
+            tl3[(PROC_STACK_VA >> 12) & 0x1FF]
+                = make_page((unsigned long)np_page, ATTR_NORMAL)
+                  | (1UL << 6);   /* v0.26：改回 EL0 可写（bit7 实测拦写） */
+            cp->pages[1] = np_page;
+            g_cow_faults++;
+            uart_puts("[cow] copy-on-write page cloned, retrying\r\n");
+        }
+        __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"(child_ttbr0) : "memory");
+        tlb_flush();
+        if (np_page)
+            return 0;   /* elr 不动，原指令重试 */
+        /* 分配失败：落回隔离/RO 路径处理 */
     }
 
     /* v0.18：EL0 异常隔离——来自低 EL 的中止/对齐类异常不再 panic，
@@ -1613,6 +1685,37 @@ rd_done:
     uart_puts("\r\n");
 
     if (ec == 0x25 && (dfsc & 0x3C) == 0x0C) {
+        /* v0.26：COW——调度模式下子进程写只读页（fork 克隆出的子栈）：
+         * 拦下后Alloc新页拷内容、改 EL0 可写、原地重试同一条指令
+         * （elr 不动）；父表与父页全程不动。 */
+        if (g_sched_mode && g_sched_cur >= 0
+            && far >= PROC_STACK_VA && far < PROC_STACK_VA + 0x1000UL) {
+            struct sched_proc *cp = &g_sched[g_sched_cur];
+            /* v0.26 修法：裁决全程切内核恒等表——palloc 元数据与子 tl3
+             * 都是 PA 指针，子表不映，留在子表必翻译中止（克隆同律） */
+            unsigned long child_ttbr0, kern_ttbr0;
+            __asm__ volatile("mrs %0, ttbr0_el1" : "=r"(child_ttbr0));
+            kern_ttbr0 = (unsigned long)l1_table - KERNEL_VA_BASE;
+            __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"(kern_ttbr0));
+            tlb_flush();
+            void *np_page = page_alloc(&gen_head, &gen_free_cnt);
+            if (np_page) {
+                unsigned long *old = (unsigned long *)cp->pages[1];
+                unsigned long *nw = (unsigned long *)np_page;
+                for (int i = 0; i < 512; i++) nw[i] = old[i];
+                unsigned long *tl3 = (unsigned long *)cp->pages[4];
+                tl3[(PROC_STACK_VA >> 12) & 0x1FF]
+                    = make_page((unsigned long)np_page, ATTR_NORMAL)
+                      | (1UL << 6);   /* v0.26：改回 EL0 可写（bit7 实测拦写） */
+                cp->pages[1] = np_page;
+                g_cow_faults++;
+                uart_puts("[cow] copy-on-write page cloned, retrying\r\n");
+            }
+            __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"(child_ttbr0) : "memory");
+            tlb_flush();
+            if (np_page)
+                return 0;   /* elr 不动，原指令重试 */
+        }
         /* 数据中止 + 权限错误：RO 页写入，接住并跳过 */
         g_ro_faults++;
         uart_puts("[sync] permission fault caught, skipping instruction\r\n");
@@ -1733,7 +1836,6 @@ resume:
 
 #define PROC_CODE_VA    0x10000000UL
 #define PROC_STACK_TOP  0x10200000UL
-#define PROC_STACK_VA   (PROC_STACK_TOP - PAGE_SIZE)
 
 /* v0.19：建进程——分配五页、拷贝代码、建页表，填入 p；失败自清理返回 -1 */
 static int proc_build(const char *blob, unsigned long blob_len,
@@ -1776,7 +1878,7 @@ static int proc_build(const char *blob, unsigned long blob_len,
     /* v0.25 修法：栈页 AP[2:1]=00 全 RW——内核 SVC 现场/拷贝要以 EL1 读写，
      * 01 只放行 EL0 会内核写撞权限中止（copy_to_user 伪报 EFAULT） */
     p3[(PROC_STACK_VA >> 12) & 0x1FF]
-        = make_page((unsigned long)stk, ATTR_NORMAL);
+        = make_page((unsigned long)stk, ATTR_NORMAL) | (1UL << 6);  /* v0.26：AP[2:1]=01 EL0 可读写，demo 写栈底缓冲 */
     p1[0] = ((unsigned long)tl2 & ~0xFFFUL) | 0x3UL;   /* L1[0]：低 VA 0-1GB */
 
     p->pages[0] = code;
@@ -1785,6 +1887,7 @@ static int proc_build(const char *blob, unsigned long blob_len,
     p->pages[3] = tl2;
     p->pages[4] = tl3;
     p->ttbr0 = (unsigned long)tl1 & ~0xFFFUL;
+    p->code_len = blob_len;
     return 0;
 }
 
@@ -1850,11 +1953,149 @@ static void cmd_badw(void)
     proc_run(user_bw, (unsigned long)(user_bw_end - user_bw));
 }
 
-/* v0.25：读入 demo——用户态进程 D 打招呼、SYS_READ 读一行UART输入、
+/* v0.25：读入 demo——用户态进程 D 打招呼、SYS_READ 读一行 UART 输入、
  * SYS_WRITE 原样回显，验证读侧系统调用全链路。 */
 static void cmd_ud(void)
 {
     proc_run(user_d, (unsigned long)(user_d_end - user_d));
+}
+
+/* ---- v0.26：fork demo——只起父进程（F），它 SYS_FORK 克隆出子进程，
+ * 父子各自改各自栈底缓冲副本，互不影响。 */
+static void cmd_fork(void)
+{
+    struct sched_proc *pp = &g_sched[0];
+    pp->state = PROC_IDLE;
+    if (proc_build(user_f, (unsigned long)(user_f_end - user_f), pp) != 0) {
+        uart_puts("fork: palloc failed\r\n");
+        return;
+    }
+    /* v0.26 修法：proc_build 不初始化帧——清零并装首启帧（sched 先例），
+     * 否则复用槽位带着上轮旧现场起跑 */
+    {
+        unsigned long *ff = (unsigned long *)&pp->frame;
+        for (unsigned long k = 0; k < sizeof(struct exc_frame) / 8; k++)
+            ff[k] = 0;
+        pp->frame.elr = PROC_CODE_VA;
+        pp->frame.spsr = 0;
+        pp->sp_el0 = PROC_STACK_TOP;
+        pp->ctx_switches = 0;
+        pp->ticks_used = 0;
+    }
+    for (int i = 1; i < SCHED_NPROC; i++)
+        g_sched[i].state = PROC_IDLE;
+
+    unsigned long kern_ttbr0
+        = (unsigned long)l1_table - KERNEL_VA_BASE;
+
+    uart_puts("fork: F ready, 1s tick, child clones on fork\r\n");
+
+    __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"(pp->ttbr0) : "memory");
+    tlb_flush();
+    g_sched_mode = 1;
+    g_sched_cur = 0;
+    pp->state = PROC_RUNNING;
+    g_user_exit_target = (unsigned long)&&fork_resume;
+    g_sched_done_target = (unsigned long)&&fork_done;
+    user_launch(PROC_CODE_VA, PROC_STACK_TOP);
+
+fork_resume:
+    /* 落回内核先切回恒等表再碰低 VA */
+    __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"(kern_ttbr0) : "memory");
+    tlb_flush();
+
+fork_done:
+    /* v0.26 修法：杀进程落点先切回内核恒等表——父表不映 PMM 页，
+     * 直接收摊必翻译中止（v0.18 隔离杀在非调度态无此问题，调度态才有）。 */
+    __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"(kern_ttbr0) : "memory");
+    tlb_flush();
+    uart_puts("fork: all procs done, ttbr0 restored\r\n");
+    for (int i = 0; i < SCHED_NPROC; i++)
+        proc_teardown(&g_sched[i]);
+    g_sched_mode = 0;
+    g_sched_cur = -1;
+}
+
+/* v0.26：fork——克隆当前进程到空闲槽位。同步上下文里当前 TTBR0 就是父
+ * 进程表，直接按用户 VA 读代码页/栈页内容；子进程帧=父帧（x0 清 0 作
+ * fork 返回值），SP_EL0 指向子栈顶，切入由 sched_switch_to 完成。 */
+static int clone_proc(struct sched_proc *np, struct exc_frame *ff)
+{
+    /* v0.26 修法：克隆全程切内核恒等表——palloc 元数据与子 tl3 都是 PA
+     * 指针，子表不映，留在父表必翻译中止（克隆同律）。分配必须放在
+     * 切表之后：page_alloc 碰的池页链表头是按 PA 存的，父用户表下
+     * L2[573] 为空，直接翻译中止（FAR=池页 PA）。 */
+    unsigned long parent_ttbr0, kern_ttbr0;
+    __asm__ volatile("mrs %0, ttbr0_el1" : "=r"(parent_ttbr0));
+    kern_ttbr0 = (unsigned long)l1_table - KERNEL_VA_BASE;
+    __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"(kern_ttbr0) : "memory");
+    tlb_flush();
+
+    void *code = page_alloc(&gen_head, &gen_free_cnt);
+    void *stk = page_alloc(&gen_head, &gen_free_cnt);
+    void *tl1 = page_alloc(&gen_head, &gen_free_cnt);
+    void *tl2 = page_alloc(&gen_head, &gen_free_cnt);
+    void *tl3 = page_alloc(&gen_head, &gen_free_cnt);
+    if (!code || !stk || !tl1 || !tl2 || !tl3) {
+        void *pages[5] = { code, stk, tl1, tl2, tl3 };
+        for (int i = 0; i < 5; i++)
+            if (pages[i])
+                page_free(&gen_head, pages[i], &gen_free_cnt, &gen_total,
+                          STACK_TOP_PA, DMA_POOL_BASE);
+        return -1;
+    }
+
+    struct sched_proc *cp = &g_sched[g_sched_cur];
+    unsigned long clen = cp->code_len;
+    unsigned long pcode = (unsigned long)cp->pages[0];  /* v0.26：按 PA 拷，
+                                                        * 不依赖用户 VA 走表 */
+    unsigned long pstk = (unsigned long)cp->pages[1];
+
+    frame_copy(&np->frame, ff);      /* v0.26：子帧=父帧（x0 已清 0 作
+                                       * fork 返回值；ff 在内核栈上，恒等表下可寻） */
+
+    for (unsigned long i = 0; i < clen; i++)
+        ((unsigned char *)code)[i] = *(unsigned char *)(pcode + i);
+    for (unsigned long i = 0; i < PAGE_SIZE; i++)
+        ((unsigned char *)stk)[i] = *(unsigned char *)(pstk + i);
+
+    unsigned long *p1 = (unsigned long *)tl1;
+    unsigned long *p2 = (unsigned long *)tl2;
+    unsigned long *p3 = (unsigned long *)tl3;
+    for (int i = 0; i < 512; i++) {
+        p1[i] = 0;
+        p2[i] = 0;
+        p3[i] = 0;
+    }
+    for (unsigned long i = 0; i < 16; i++)
+        p2[(0x08000000UL >> 21) + i] = make_block(0x08000000UL + i * (2UL << 20),
+                                                  ATTR_DEVICE);
+    p2[PROC_CODE_VA >> 21] = ((unsigned long)tl3 & ~0xFFFUL) | 0x3UL;
+    p3[(PROC_CODE_VA >> 12) & 0x1FF]
+        = make_page((unsigned long)code, ATTR_NORMAL) | (1UL << 6);
+    p3[(PROC_STACK_VA >> 12) & 0x1FF]
+        = make_page((unsigned long)stk, ATTR_NORMAL) | (1UL << 6)
+          | (1UL << 7);  /* v0.26：子栈 bit7 拦写——COW 子进程写时触发
+                           * [cow] 拦护后 Alloc 新页改可写（EL1 全程可写） */
+    p1[0] = ((unsigned long)tl2 & ~0xFFFUL) | 0x3UL;
+
+    np->pages[0] = code;
+    np->pages[1] = stk;
+    np->pages[2] = tl1;
+    np->pages[3] = tl2;
+    np->pages[4] = tl3;
+    np->ttbr0 = (unsigned long)tl1 & ~0xFFFUL;
+    np->sp_el0 = PROC_STACK_TOP;   /* v0.26 修法：必须是 VA（克隆初版误放 PA，
+                                    * 子进程 eret 后 SP 撞表翻译中止） */
+    np->state = PROC_READY;
+    np->ctx_switches = 0;
+    np->ticks_used = 0;
+    np->exit_code = 0;
+    np->code_len = clen;
+
+    __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"(parent_ttbr0) : "memory");
+    tlb_flush();
+    return 0;
 }
 
 /* ---- v0.19：调度器核心 ----
@@ -1943,7 +2184,7 @@ static void cmd_sched(void)
     }
 
     /* 首启帧：各进程都从各自入口起跑（尚未跑过、无历史现场可装） */
-    for (int i = 0; i < SCHED_NPROC; i++) {
+    for (int i = 0; i < 3; i++) {          /* v0.26：SCHED_NPROC 已扩 4，只点 A/B/C */
         struct sched_proc *p = &g_sched[i];
         unsigned long *f = (unsigned long *)&p->frame;
         for (unsigned long k = 0; k < sizeof(struct exc_frame) / 8; k++)
@@ -2140,6 +2381,11 @@ static void exec_line(const char *line)
     if (line[0] == 'u' && line[1] == 'd'
         && (line[2] == '\0' || line[2] == ' ')) {
         cmd_ud();
+        return;
+    }
+    if (line[0] == 'f' && line[1] == 'o' && line[2] == 'r' && line[3] == 'k'
+        && (line[4] == '\0' || line[4] == ' ')) {
+        cmd_fork();
         return;
     }
     if (line[0] == 'p' && line[1] == 's' && line[2] == '\0') {
