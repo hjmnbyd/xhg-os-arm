@@ -345,3 +345,22 @@ v0.9 当班未推送，本班已补推并挂 Release。
 1. 内核高地址映射（内核搬高 VA，为进程地址空间腾地方）
 2. slab 分配器（内核堆之上的通用对象池，配合 ktest 风格压测）
 3. 若做进程：v0.14 的 user_launch/SVC 骨架可直接复用，补 TTBR0 切换即可
+
+## 2026-12-27 晚班（20-24 班）
+
+### 本班产出
+
+| 版本 | 内容 | 提交 | 标签 |
+|------|------|------|------|
+| v0.27 | 优先级/多级反馈调度：tick 按有效优先级选种（小者胜），老龄防饿（READY 每空转 6 tick 提一级封顶 0），sched 演示 A>B>C，ps 显示 prio | b9b16f2 | v0.27-prio |
+
+QEMU 实测验收连跑 3 次输出一致：A 主导运行、B 中频、C 低频但靠老龄提级跑完 6 轮完整退场。
+
+### 本班踩坑
+1. **（环境）沙箱重置后 apt 全坏**：setgroups 被禁（error 112），apt-get update/download/install 全不可用；改 curl 直取 mirrors.aliyun.com 的 deb 用 dpkg -i 安装。
+2. **（环境）cc1 不在 gcc 包里**：noble 的交叉编译器把 cc1 放在 cpp-13-aarch64-linux-gnu 包，dpkg -x 解包手工复制到 /usr/libexec/gcc-cross/aarch64-linux-gnu/13/ 即可，不用修 dpkg 依赖。
+3. **（环境）gcc 安装报依赖错误不要紧**：二进制和 cc1 能用即达标，dpkg 状态机残留 iU 无碍构建。
+
+### 下一班建议
+1. **walk 扩展**：加第二参数选表（当前自动按 VA 最高位），或支持 walk 用户进程表（sched 进行中无法从 shell 调用，需内核侧触发）。
+2. **fork 语义补齐**：当前 fork 是同步克隆（svc 内完成切表），可考虑 exec/wait 让父子协作成完整 shell 管道。
