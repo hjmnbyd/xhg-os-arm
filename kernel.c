@@ -99,6 +99,8 @@ struct sched_proc {
     unsigned long ctx_switches;   /* v0.21：被切入用户态的次数 */
     unsigned long ticks_used;     /* v0.21：在跑时消耗的 tick 数 */
     unsigned long code_len;       /* v0.26：代码页字节数（fork 克隆用） */
+    int priority;                 /* v0.27：0=最高，数字越大优先级越低 */
+    unsigned long age;            /* v0.27：空转轮数（每空转 6 tick 临时提一级） */
     void *pages[5];               /* code, stk, tl1, tl2, tl3 */
     struct exc_frame frame;
 };
@@ -157,6 +159,14 @@ void irq_handler(unsigned long frame_arg)
             && g_sched[g_sched_cur].state == PROC_RUNNING) {
             struct exc_frame *f = (struct exc_frame *)frame_arg;
             g_sched[g_sched_cur].ticks_used++;   /* v0.21：该 tick 归当前进程 */
+            g_sched[g_sched_cur].age = 0;        /* v0.27：在跑不计数龄 */
+
+            /* v0.27：所有 READY 进程空转计数龄，每 6 tick 有效优先级提一级 */
+            for (int i = 1; i < SCHED_NPROC; i++) {
+                struct sched_proc *p = &g_sched[i];
+                if (p->state == PROC_READY)
+                    p->age++;
+            }
             if ((f->spsr & 0xFUL) == 0UL)
                 sched_tick_switch(f);
         }
@@ -204,14 +214,14 @@ static void cmd_help(void)
     uart_puts("commands: help, ver, hva, echo <text>, uptime, mmu, l2, pmem,\r\n");
     uart_puts("          palloc [dma], pfree <hex> [dma], ptest,\r\n");
     uart_puts("          kmalloc <bytes>, kfree <hex>, kheap, ktest,\r\n");
-    uart_puts("          stest, slab, proc, bad, badw, sched, ps, clear\r\n");
+    uart_puts("          stest, slab, proc, bad, badw, sched (prio A>B>C), ps, clear\r\n");
     uart_puts("          peek <hex>, poke <hex> <hex>, walk <hex va>,\r\n");
     uart_puts("          rotest, user, ud, fork, clear\r\n");
 }
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.26-fork (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
+    uart_puts("XHG OS ARM64 v0.27-prio (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
 }
 
 /* v0.15：高地址映射布局速览 */
@@ -2122,15 +2132,27 @@ static void sched_switch_to(struct sched_proc *np, struct exc_frame *f)
 }
 
 /* v0.22：从当前槽位的下一个开始环形找第一个 READY 进程，没有则返回空 */
+/* v0.27：优先级选种——所有 READY 里有效优先级最高（数字最小）的胜出，
+ * 同级按轮转顺序取第一个；有效优先级含老龄提级（age>=6 每提一级，
+ * 封顶 0），防止低优先级进程饿死。 */
 static struct sched_proc *sched_next_ready(void)
 {
+    struct sched_proc *best = (void *)0;
+    int best_eff = 0x7FFFFFFF;
     for (int i = 1; i < SCHED_NPROC; i++) {
         struct sched_proc *np
             = &g_sched[(g_sched_cur + i) % SCHED_NPROC];
-        if (np->state == PROC_READY)
-            return np;
+        if (np->state != PROC_READY)
+            continue;
+        int eff = np->priority - (int)(np->age / 6);
+        if (eff < 0)
+            eff = 0;
+        if (eff < best_eff) {
+            best_eff = eff;
+            best = np;
+        }
     }
-    return (void *)0;
+    return best;
 }
 
 static void sched_tick_switch(struct exc_frame *f)
@@ -2197,11 +2219,15 @@ static void cmd_sched(void)
         p->ticks_used = 0;
     }
     pa->ctx_switches = 1;                 /* v0.21：下面 user_launch 直接切入 A */
+    pa->priority = 0;                     /* v0.27：A 高、B 中、C 低 */
+    pb->priority = 1;
+    pc->priority = 2;
+    pa->age = pb->age = pc->age = 0;
 
     g_sched_mode = 1;
     g_sched_cur = -1;
     g_sched_done_target = (unsigned long)&&sched_done;
-    uart_puts("sched: A/B/C ready, 1s tick round-robin, 6 turns each\r\n");
+    uart_puts("sched: A/B/C ready, priority A>B>C, aging 6t, 1s tick\r\n");
 
     unsigned long kern_ttbr0
         = (unsigned long)l1_table - KERNEL_VA_BASE;
@@ -2233,6 +2259,8 @@ static void cmd_ps(void)
         uart_putdec((unsigned long)(i + 1));
         uart_puts(" state=");
         uart_puts(st_name[p->state]);
+        uart_puts(" prio=");
+        uart_putdec((unsigned long)p->priority);
         uart_puts(" ctx=");
         uart_putdec(p->ctx_switches);
         uart_puts(" ticks=");
@@ -2438,7 +2466,7 @@ void kernel_main(void)
 
     /* v0.10：内核堆——从通用池划 2MB，kmalloc/kfree 就位 */
     kheap_init();
-    uart_puts("v0.24 shell online, type 'help' (IRQ/MMU/L2/PMM/kheap/peek/sync/user/highva/slab/proc/isolation/sched/syscall/copyfixup/psstat/yield/walk on)\n");
+    uart_puts("v0.27-prio shell online, type 'help' (IRQ/MMU/L2/PMM/kheap/peek/sync/user/highva/slab/proc/isolation/sched/syscall/copyfixup/psstat/yield/walk on)\n");
 
     for (;;) {
         uart_puts("xhg> ");
