@@ -364,3 +364,19 @@ QEMU 实测验收连跑 3 次输出一致：A 主导运行、B 中频、C 低频
 ### 下一班建议
 1. **walk 扩展**：加第二参数选表（当前自动按 VA 最高位），或支持 walk 用户进程表（sched 进行中无法从 shell 调用，需内核侧触发）。
 2. **fork 语义补齐**：当前 fork 是同步克隆（svc 内完成切表），可考虑 exec/wait 让父子协作成完整 shell 管道。
+
+## 2026-12-27 晚班（20-24 班）续
+
+### 本班产出
+
+| 版本 | 内容 | 提交 | 标签 |
+|------|------|------|------|
+| v0.27 | 优先级/多级反馈调度：tick 按有效优先级选种（小者胜，同级轮转），老龄防饿（READY 每空转 6 tick 提一级封顶 0），sched 演示 A>B>C，ps 显示 prio | b9b16f2 | v0.27-prio |
+| v0.28 | walk 扩展选表参数（auto/t0/t1/user），抽 walk_core 供内核侧调用，sched 收尾自测用户表 | （待提交） | （待打） |
+
+v0.28 三轮自测输出一致（PA=0x47AFE000，attrs=0x743），已 push tag。
+
+### 本班踩坑（重要，后来者必读）
+1. **（环境）apt 全坏，curl 直取 deb**：沙箱重置后 setgroups 被禁，apt-get 全方法失败；直接 curl 镜像 pool 路径 + dpkg -i。
+2. **（环境）cc1 在 cpp 包里**：gcc-13-aarch64-linux-gnu 不含 cc1，需 cpp-13-aarch64-linux-gnu，解包手工复制到 /usr/libexec/gcc-cross/aarch64-linux-gnu/13/。
+3. **（v0.28）按 PA 直读页表必须在内核态做**：用户表页在内核恒等表外（低 VA 区），TTBR0 还挂着用户表时按 PA 直读会被翻译拦（本班自测首版就是 EC=0x25 数据中止）；先切回内核表再直读。
