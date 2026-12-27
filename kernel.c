@@ -215,13 +215,13 @@ static void cmd_help(void)
     uart_puts("          palloc [dma], pfree <hex> [dma], ptest,\r\n");
     uart_puts("          kmalloc <bytes>, kfree <hex>, kheap, ktest,\r\n");
     uart_puts("          stest, slab, proc, bad, badw, sched (prio A>B>C), ps, clear\r\n");
-    uart_puts("          peek <hex>, poke <hex> <hex>, walk <hex va>,\r\n");
+    uart_puts("          peek <hex>, poke <hex> <hex>, walk <hex va> [t0|t1|user],\r\n");
     uart_puts("          rotest, user, ud, fork, clear\r\n");
 }
 
 static void cmd_ver(void)
 {
-    uart_puts("XHG OS ARM64 v0.27-prio (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
+    uart_puts("XHG OS ARM64 v0.28-walk (aarch64, QEMU virt, kernel @ TTBR1 high VA)\n");
 }
 
 /* v0.15：高地址映射布局速览 */
@@ -1350,24 +1350,21 @@ static void cmd_poke(const char *args)
 
 /* v0.24：页表遍历自省——walk <hex va>，按 VA 最高位选 TTBR0/TTBR1 表，
  * 打印 L1/L2/L3 描述符与翻译结果。表项物理地址经恒等映射直读。 */
-static void cmd_walk(const char *args)
+/* v0.28：freestanding 环境无 string.h，walk 选表参数要用短比较 */
+static int streq(const char *a, const char *b)
 {
-    const char *end;
-    unsigned long va = parse_hex(args, &end);
-    if (end == skip_spaces(args) || *end != '\0') {
-        uart_puts("usage: walk <hex va>\r\n");
-        return;
-    }
+    while (*a && *b && *a == *b) { a++; b++; }
+    return *a == *b;
+}
 
-    unsigned long ttbr0, ttbr1;
-    __asm__ volatile("mrs %0, ttbr0_el1" : "=r"(ttbr0));
-    __asm__ volatile("mrs %0, ttbr1_el1" : "=r"(ttbr1));
-    int high = (va >> 63) != 0;
-    unsigned long table_pa = high ? (ttbr1 & ~0xFFFUL)
-                                  : (ttbr0 & ~0xFFFUL);
+/* v0.28：walk 核心——按给定表基址走 L1/L2/L3 并打印描述符 */
+static void walk_core(unsigned long va, unsigned long table_pa, const char *tab)
+{
     uart_puts("walk va=0x");
     uart_puthex64(va);
-    uart_puts(high ? " [TTBR1]\r\n" : " [TTBR0]\r\n");
+    uart_puts("[");
+    uart_puts(tab);
+    uart_puts("] ");
 
     /* L1（起始级，索引 va[38:30]）：块=01，表=11，无效=00 */
     unsigned long i1 = (va >> 30) & 0x1FF;
@@ -1426,6 +1423,42 @@ static void cmd_walk(const char *args)
         return;
     }
     uart_puts("\r\n");
+}
+
+/* v0.28：walk shell 命令——auto 按 VA 最高位选表，t0/t1 强制，用户 走当前调度进程表 */
+static void cmd_walk(const char *args)
+{
+    const char *end;
+    unsigned long va = parse_hex(args, &end);
+    if (end == skip_spaces(args)) {
+        uart_puts("usage: walk <hex va> [auto|t0|t1|user]\r\n");
+        return;
+    }
+
+    unsigned long ttbr0, ttbr1;
+    __asm__ volatile("mrs %0, ttbr0_el1" : "=r"(ttbr0));
+    __asm__ volatile("mrs %0, ttbr1_el1" : "=r"(ttbr1));
+    int high = (va >> 63) != 0;
+    unsigned long table_pa = high ? (ttbr1 & ~0xFFFUL)
+                                  : (ttbr0 & ~0xFFFUL);
+    const char *tab = "auto";
+    const char *a2 = skip_spaces(end);
+    if (*a2 != '\0') {
+        if (streq(a2, "t0")) { table_pa = ttbr0 & ~0xFFFUL; tab = "t0"; }
+        else if (streq(a2, "t1")) { table_pa = ttbr1 & ~0xFFFUL; tab = "t1"; }
+        else if (streq(a2, "user")) {
+            if (!(g_sched_mode && g_sched_cur >= 0)) {
+                uart_puts("walk user: no sched process\r\n");
+                return;
+            }
+            table_pa = g_sched[g_sched_cur].ttbr0;
+            tab = "user";
+        } else {
+            uart_puts("usage: walk <hex va> [auto|t0|t1|user]\r\n");
+            return;
+        }
+    }
+    walk_core(va, table_pa, tab);
 }
 
 /* ---- v0.13：同步异常恢复 + 只读页保护 ----
@@ -2241,6 +2274,11 @@ sched_done:
     /* 两进程都退场：先切回内核恒等表，再收摊 */
     __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"(kern_ttbr0) : "memory");
     tlb_flush();
+
+    /* v0.28：自测——内核表生效后按 PA 直读 A 表走一遍用户入口 VA */
+    uart_puts("walk selftest A[user_a]:\r\n");
+    walk_core(PROC_CODE_VA, g_sched[0].ttbr0, "selftest");
+
     uart_puts("sched: all procs done, ttbr0 restored\r\n");
     proc_teardown(pa);
     proc_teardown(pb);
@@ -2466,7 +2504,7 @@ void kernel_main(void)
 
     /* v0.10：内核堆——从通用池划 2MB，kmalloc/kfree 就位 */
     kheap_init();
-    uart_puts("v0.27-prio shell online, type 'help' (IRQ/MMU/L2/PMM/kheap/peek/sync/user/highva/slab/proc/isolation/sched/syscall/copyfixup/psstat/yield/walk on)\n");
+    uart_puts("v0.28-walk shell online, type 'help' (IRQ/MMU/L2/PMM/kheap/peek/sync/user/highva/slab/proc/isolation/sched/syscall/copyfixup/psstat/yield/walk on)\n");
 
     for (;;) {
         uart_puts("xhg> ");
