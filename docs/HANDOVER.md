@@ -380,3 +380,21 @@ v0.28 三轮自测输出一致（PA=0x47AFE000，attrs=0x743），已 push tag�
 1. **（环境）apt 全坏，curl 直取 deb**：沙箱重置后 setgroups 被禁，apt-get 全方法失败；直接 curl 镜像 pool 路径 + dpkg -i。
 2. **（环境）cc1 在 cpp 包里**：gcc-13-aarch64-linux-gnu 不含 cc1，需 cpp-13-aarch64-linux-gnu，解包手工复制到 /usr/libexec/gcc-cross/aarch64-linux-gnu/13/。
 3. **（v0.28）按 PA 直读页表必须在内核态做**：用户表页在内核恒等表外（低 VA 区），TTBR0 还挂着用户表时按 PA 直读会被翻译拦（本班自测首版就是 EC=0x25 数据中止）；先切回内核表再直读。
+
+## 2026-12-28 晚班（20-24 班）续
+
+### 本班产出
+
+| 版本 | 内容 | 提交 | 标签 |
+|------|------|------|------|
+| v0.29 | exec/wait 语义补齐：SYS_EXEC 换镜像（内核 VA blob 装载）、SYS_WAIT 等子退出收信用，proc_teardown 自行切内核表还池，fw fork+exec+wait 管线 QEMU 实跑打通 | ad17b0a | v0.29-exec |
+
+v0.29 验收：fw 三连输出一致（fw→E 串→子退 5→W 串→父退 3→全槽收摊）；fork 回归无损（COW 拦护、copy intact）。已挂 Release（中文说明）。
+
+### 本班踩坑（重要，后来者必读）
+4. **（v0.29）adr 拿不到内核 VA**：adr 是 PC 相对指令，进程在 PROC_CODE_VA(0x10000000) 跑时 adr user_e 算出的是 PROC_CODE_VA+链接偏移，不是内核 VA；且 adr 的 sf=0 编码会把 0xFFFFFFC0 截成 0xFFFFFC0（差一个 F 整值错 0xF0000000）。demo blob 改由内核传默认值（SYS_EXEC x1=0/x2=0 → user_e），用户 VA 装载留作下轮。
+5. **（v0.29）收尸必须切内核表**：exec 换镜像后父 wait 收尸，proc_teardown 在父用户表下直接还池页必翻译拦（FAR=池页 PA）；proc_teardown 已改为自行切内核恒等表还页再切回。
+
+### 下一班建议
+1. exec 用户 VA blob 装载（SYS_EXEC x1 传用户指针，需要父表把 blob 所在用户页映进子表或临时切内核表直拷——参照 clone_proc 切表口径）。
+2. exec 后旧进程用户表残留：exec_proc 把旧五页还池但没清旧 p2/p3 对旧代码/栈页的映射，若旧页被复用可能映射错内容，下轮可考虑 exec 时重算整表或清残留项。
