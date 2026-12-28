@@ -534,7 +534,86 @@ f_msg_cb:
     .ascii "F: child: copy broken\r\n"
 user_f_end:
 
-.ltorg
+    .ltorg
+
+// ---- v0.29：exec 镜像 demo（user_e）——被子进程 exec 换上来的新镜像：
+// 报个到、退出码 5。全 PC 相对引用，连着被拷进新代码页到 PROC_CODE_VA
+// 也能跑；被 exec 时从内核 VA 装载（克隆表映不到内核 VA，demo 走内核源）。
+.align 2
+.global user_e
+.global user_e_end
+user_e:
+    movz x0, #3
+    adr  x1, e_msg
+    adr  x2, e_msg_end
+    subs x2, x2, x1
+    svc  #0                   // SYS_WRITE：E 串
+    mov  x0, #1
+    movz x1, #5
+    svc  #0                   // SYS_EXIT：退出码 5
+e_msg:
+    .ascii "E: exec ok, new image alive\r\n"
+e_msg_end:
+user_e_end:
+
+// ---- v0.29：fork+exec+wait demo（user_g）——父 F fork 出子（C 槽位 2），
+// 子 exec 换 user_e 镜像报 E 串、退出码 5，父 wait 收信用报 W 串。
+.align 2
+.global user_g
+.global user_g_end
+user_g:
+    mov  x0, #7
+    svc  #0                   // SYS_FORK：子 x0=0 跑 g_child，父拿 pid=2
+    cmp  x0, #0
+    b.eq g_child
+    mov  x0, #9               // SYS_WAIT
+    movz x1, #2
+    svc  #0
+    cmp  x0, #5
+    b.eq g_parent_ok
+    mov  x0, #3
+    adr  x1, g_msg_wfail
+    adr  x2, g_msg_wfail_end
+    subs x2, x2, x1
+    svc  #0
+    mov  x0, #1
+    movz x1, #4
+    svc  #1
+g_parent_ok:
+    mov  x0, #3
+    adr  x1, g_msg_gok
+    adr  x2, g_msg_gok_end
+    subs x2, x2, x1
+    svc  #0
+    mov  x0, #1
+    movz x1, #3
+    svc  #1
+g_child:
+    mov  x0, #8               // SYS_EXEC
+    movz x1, #0               // x1=0/x2=0：内核默认blob（user_e）。adr 取不到
+    movz x2, #0               // 内核 VA——位置无关取址只对自身镜像有效
+    svc  #0                   // 成功不返回：已切进新镜像
+    // 失败路径 x0=-1：报 E 串、退出码 6
+    mov  x0, #3
+    adr  x1, g_msg_efail
+    adr  x2, g_msg_efail_end
+    subs x2, x2, x1
+    svc  #0
+    mov  x0, #1
+    movz x1, #6
+    svc  #1
+g_msg_wfail:
+    .ascii "W: parent: wait fail\r\n"
+g_msg_wfail_end:
+g_msg_gok:
+    .ascii "W: parent: child code 5 ok\r\n"
+g_msg_gok_end:
+g_msg_efail:
+    .ascii "C: child: exec failed\r\n"
+g_msg_efail_end:
+user_g_end:
+
+    .ltorg
 
 .ltorg
 
