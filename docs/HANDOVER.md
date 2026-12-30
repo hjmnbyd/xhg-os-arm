@@ -398,3 +398,23 @@ v0.29 验收：fw 三连输出一致（fw→E 串→子退 5→W 串→父退 3�
 ### 下一班建议
 1. exec 用户 VA blob 装载（SYS_EXEC x1 传用户指针，需要父表把 blob 所在用户页映进子表或临时切内核表直拷——参照 clone_proc 切表口径）。
 2. exec 后旧进程用户表残留：exec_proc 把旧五页还池但没清旧 p2/p3 对旧代码/栈页的映射，若旧页被复用可能映射错内容，下轮可考虑 exec 时重算整表或清残留项。
+
+## 2026-12-30 晚班（20-24 班）
+
+### 本班产出
+
+| 版本 | 内容 | 提交 | 标签 |
+|------|------|------|------|
+| v0.30 | exec 用户 VA blob 装载：SYS_EXEC x1 收用户 VA，内核恒等表下按父表 L1/L2/L3 逐页翻译 PA 直拷（user_va_to_pa，2M 块/4K 页口径），失败统一恢复父表再退（exec_fail_restore）；fw 演示 user_h 报 H 串退 6、父 wait 收 W 串 | cb12cc9 | v0.30-exec |
+
+v0.30 验收：QEMU 三轮输出一致（XSVC 7 fork → XSVC 8 exec → XE1-E7 跟踪 → H 串 → 子退 6 → XSVC 9 wait → W 串 → 父退 3）。
+
+### 本班踩坑（重要，后来者必读）
+5. **（v0.30）拷贝循环必须带页内偏移**：pa 是页基址，`*(pa+j)` 缺 `po` 会把页开头当 blob 头拷——首版把 user_g 的 fork 头（svc 7）拷进新镜像，新进程一跑就乱序。
+6. **（v0.30）建像 Span 必须覆盖 exec 源 blob**：user_h 在 user_g 镜像内（偏移 0xE4），proc_build 只 Span user_g..user_g_end 时源页为零，新镜像 udfig #0（sync EC=0 DFSC=0 FAR=0 全零是 udfig 特征）。fw 调用改 Span user_g..user_h_end。
+7. **（环境）qemu-system-arm 与 common 版本钉死**：mirror pool 的 8.2.2-0ubuntu1 与在装 common .18 不符，audio 模块加载 Assertion 失败；改用 `-audio none` 绕过（裸机无音频设备，不影响验收）。libc6 配置死锁（amd64/i386 版本互锁）时，`dpkg -r libc6:i386` 解锁后 i386 libc6-i386 需同版本对齐；dpkg 状态机坏了不影响文件在位——gcc-13/cc1/binutils 文件在 /usr/bin 与 /usr/libexec/gcc-cross 在位即能用。
+8. **（检索） XSVC 调试打印**：sync_handler 收 svc 打印 nr/x1/x2，检索口诀 XSVC/SXC/XS；exec 跟踪 XE1-E7（va/len、va/pa、copied、table ok、old freed、switched、cur/elr）。
+
+### 下一班建议
+1. **exec 旧表残留**：exec_proc 把旧五页还池但没清旧 p2/p3 对旧代码/栈页的映射，若旧页被复用可能映射错内容（handover 12-28 遗留）；可考虑 exec 时重算整表或清残留项。
+2. **用户 VA exec 的真进程场景**：当前 demo 源 blob 在自身镜像内；真实场景是 exec 别的进程/内核 VA blob，需确认父表口径（本表 vs 父表）与 COW 拦护的交互。
