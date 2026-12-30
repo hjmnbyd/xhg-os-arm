@@ -556,8 +556,10 @@ e_msg:
 e_msg_end:
 user_e_end:
 
-// ---- v0.29：fork+exec+wait demo（user_g）——父 F fork 出子（C 槽位 2），
-// 子 exec 换 user_e 镜像报 E 串、退出码 5，父 wait 收信用报 W 串。
+// ---- v0.30：fork+exec+wait demo（user_g）——父 F fork 出子（C 槽位 2），
+// 子 exec 把自身镜像里的 user_h 当用户 VA 传给 SYS_EXEC（v0.30 用户 VA
+// 装载：内核按父表逐页翻译 PA 直拷），换新镜像报 H 串、退出码 6，
+// 父 wait 收信用报 W 串。
 .align 2
 .global user_g
 .global user_g_end
@@ -569,7 +571,7 @@ user_g:
     mov  x0, #9               // SYS_WAIT
     movz x1, #2
     svc  #0
-    cmp  x0, #5
+    cmp  x0, #6
     b.eq g_parent_ok
     mov  x0, #3
     adr  x1, g_msg_wfail
@@ -590,8 +592,9 @@ g_parent_ok:
     svc  #1
 g_child:
     mov  x0, #8               // SYS_EXEC
-    movz x1, #0               // x1=0/x2=0：内核默认blob（user_e）。adr 取不到
-    movz x2, #0               // 内核 VA——位置无关取址只对自身镜像有效
+    adr  x1, user_h           // v0.30：x1=用户 VA（自身镜像里的 blob）
+    adr  x2, user_h_end
+    subs x2, x2, x1
     svc  #0                   // 成功不返回：已切进新镜像
     // 失败路径 x0=-1：报 E 串、退出码 6
     mov  x0, #3
@@ -606,12 +609,32 @@ g_msg_wfail:
     .ascii "W: parent: wait fail\r\n"
 g_msg_wfail_end:
 g_msg_gok:
-    .ascii "W: parent: child code 5 ok\r\n"
+    .ascii "W: parent: child code 6 ok\r\n"
 g_msg_gok_end:
 g_msg_efail:
     .ascii "C: child: exec failed\r\n"
 g_msg_efail_end:
 user_g_end:
+
+// ---- v0.30：exec 用户 VA 装载演示（user_h）——被子进程用自身镜像里的
+// 用户 VA 传给 SYS_EXEC 换上来的新镜像：报 H 串、退出码 6。全 PC 相对
+// 引用，被 exec 从用户 VA 装载（内核按父表逐页翻译 PA 直拷）后跑。
+.align 2
+.global user_h
+.global user_h_end
+user_h:
+    movz x0, #3
+    adr  x1, h_msg
+    adr  x2, h_msg_end
+    subs x2, x2, x1
+    svc  #0                   // SYS_WRITE：H 串
+    mov  x0, #1
+    movz x1, #6
+    svc  #1                   // SYS_EXIT：退出码 6
+h_msg:
+    .ascii "H: user-va blob loaded\r\n"
+h_msg_end:
+user_h_end:
 
     .ltorg
 

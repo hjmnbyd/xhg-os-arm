@@ -50,6 +50,8 @@ extern char user_e[];                 /* v0.29：exec 镜像（被 loader 装入
 extern char user_e_end[];
 extern char user_g[];                 /* v0.29：fork+exec+wait demo 父进程 */
 extern char user_g_end[];
+extern char user_h[];                 /* v0.30：exec 用户 VA 装载 demo 镜像 */
+extern char user_h_end[];
 
 /* link.ld：栈顶（栈在 .bss 之后 16KB），分配器从其页对齐处向上。
  * v0.15：内核链接在高 VA（TTBR1 范围），VMA - LMA = KERNEL_VA_BASE；
@@ -1520,6 +1522,9 @@ unsigned long sync_handler(unsigned long esr, unsigned long far,
 
     if (ec == 0x15) {
         /* SVC from AArch64：用户态系统调用（v0.14） */
+        uart_puts("XSVC nr="); uart_puthex64(f->x[0]);
+        uart_puts(" x1="); uart_puthex64(f->x[1]);
+        uart_puts(" x2="); uart_puthex64(f->x[2]); uart_puts("\r\n");
         if (f->x[0] == SYS_PRINT) {
             /* v0.20：改走安全拷贝，用户指针越界返回错误不再裸读 */
             static char pbuf[128];
@@ -2139,7 +2144,11 @@ static void cmd_fw(void)
 {
     struct sched_proc *pp = &g_sched[0];
     pp->state = PROC_IDLE;
-    if (proc_build(user_g, (unsigned long)(user_g_end - user_g), pp) != 0) {
+    /* v0.30：建像 Span 必须覆盖 user_h——exec 子进程用自身镜像里的
+     * user_h VA（adr 取值 0x100000E4，即偏移 0xE4）当装载源，user_h 紧跟
+     * user_g_end（偏移 0xD1）之后落在 Span 内，proc_build 才能把它拷进
+     * 代码页；否则翻译出的 PA 对的是页内零，新镜像 udfig #0 全零乱序。 */
+    if (proc_build(user_g, (unsigned long)(user_h_end - user_g), pp) != 0) {
         uart_puts("fw: palloc failed\r\n");
         return;
     }
@@ -2281,11 +2290,46 @@ void *memcpy(void *dst, const void *src, unsigned long n)
 }
 
 /* ---- v0.29：exec——把当前进程镜像换成新 blob ----
- * x1=内核 blob VA（demo 镜像内嵌在内核数据段，克隆表映不到内核 VA，
- * 用户态传指针会被翻译拦——本班先以内核 VA 装载，用户 VA 装载留作下轮），
- * x2=长度。与 clone_proc 同套路：内核恒等表下分配五页、拷镜像、建表，
+ * x1=源镜像 VA（v0.30 起：内核 VA 或父表可译的用户 VA 都收，内核 VA 走
+ * 恒等直拷，用户 VA 按父表逐页翻译 PA 后直拷），x2=长度。
+ * 与 clone_proc 同套路：内核恒等表下分配五页、拷镜像、建表，
  * 区别在栈页全新可写（无 COW 拦护）、PC 指向 PROC_CODE_VA、还掉旧五页。
  * 成功不返回（新镜像从 PROC_CODE_VA 起跑），失败返回 -1。 */
+/* v0.30：按给定父表把用户 VA 翻译成 PA（本项目口径：表=11、块=01、页=11；
+ * L2 块直接给 2M 基址，L3 页给 4K 基址）。翻译失败（无效描述符）返回 0。 */
+static unsigned long user_va_to_pa(unsigned long ttbr0, unsigned long va)
+{
+    unsigned long *l1 = (unsigned long *)ttbr0;
+    unsigned long d = l1[(va >> 30) & 0x1FFUL];
+    if ((d & 3UL) != 3UL)                  /* 必须是表描述符 */
+        return 0;
+    unsigned long *l2 = (unsigned long *)(d & ~0xFFFUL);
+    d = l2[(va >> 21) & 0x1FFUL];
+    if ((d & 3UL) == 3UL) {                /* L2 仍是表 → 走 L3 */
+        unsigned long *l3 = (unsigned long *)(d & ~0xFFFUL);
+        d = l3[(va >> 12) & 0x1FFUL];
+        if ((d & 3UL) != 3UL)              /* 页描述符 */
+            return 0;
+        return d & ~0xFFFUL;
+    }
+    if ((d & 3UL) != 1UL)                  /* 2M 块描述符 */
+        return 0;
+    return d & ~0x1FFFFFUL;
+}
+
+/* v0.30：失败路径统一恢复父表再退（v0.29 失败时留在内核恒等表，
+ * 父进程用户代码 VA 必翻译拦）。 */
+static int exec_fail_restore(unsigned long parent_ttbr0, void *pages[5])
+{
+    for (int i = 0; i < 5; i++)
+        if (pages[i])
+            page_free(&gen_head, pages[i], &gen_free_cnt, &gen_total,
+                      STACK_TOP_PA, DMA_POOL_BASE);
+    __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"(parent_ttbr0) : "memory");
+    tlb_flush();
+    return -1;
+}
+
 static int exec_proc(const char *blob, unsigned long blob_len, struct exc_frame *ff)
 {
     struct sched_proc *cp = &g_sched[g_sched_cur];
@@ -2300,24 +2344,43 @@ static int exec_proc(const char *blob, unsigned long blob_len, struct exc_frame 
     void *tl1 = page_alloc(&gen_head, &gen_free_cnt);
     void *tl2 = page_alloc(&gen_head, &gen_free_cnt);
     void *tl3 = page_alloc(&gen_head, &gen_free_cnt);
-    if (!code || !stk || !tl1 || !tl2 || !tl3) {
-        void *pages[5] = { code, stk, tl1, tl2, tl3 };
-        for (int i = 0; i < 5; i++)
-            if (pages[i])
-                page_free(&gen_head, pages[i], &gen_free_cnt, &gen_total,
-                          STACK_TOP_PA, DMA_POOL_BASE);
-        return -1;
-    }
+    if (!code || !stk || !tl1 || !tl2 || !tl3)
+        return exec_fail_restore(parent_ttbr0,
+            (void *[5]){ code, stk, tl1, tl2, tl3 });
 
-    /* 源是内核 VA blob，终态内核恒等表下直接按 VA 拷（v0.29：自备拷贝，
-     * 不许调 libc memcpy——GCC 会把字节循环优化成对它的引用） */
+    /* v0.30：源可为用户 VA——内核恒等表下按父表逐页翻译 PA 再拷
+     * （用户 VA 在内核表下不映射，直接按 VA 拷必翻译拦；blob 尾页
+     * 跨页时逐段各自翻译）。blob 长度受处理器 len < PAGE_SIZE 约束，
+     * 跨页兜底也在这里。 */
     unsigned char *dst = (unsigned char *)code;
-    const unsigned char *src = (const unsigned char *)blob;
-    for (unsigned long i = 0; i < blob_len; i++)
-        dst[i] = src[i];
+    unsigned long off = 0, src_va = (unsigned long)blob;
+    uart_puts("XE1 va="); uart_puthex64((unsigned long)blob);
+    uart_puts(" len="); uart_puthex64(blob_len); uart_puts("\r\n");
+    while (off < blob_len) {
+        unsigned long pa = (src_va < 0x800000000000UL)
+            ? user_va_to_pa(parent_ttbr0, src_va) : src_va;
+        uart_puts("XE2 va="); uart_puthex64(src_va);
+        uart_puts(" pa="); uart_puthex64(pa); uart_puts("\r\n");
+        if (!pa)
+            return exec_fail_restore(parent_ttbr0,
+                (void *[5]){ code, stk, tl1, tl2, tl3 });
+        unsigned long chunk = PAGE_SIZE - (src_va & 0xFFFUL);
+        if (chunk > blob_len - off)
+            chunk = blob_len - off;
+        /* v0.30 修法：源 VA 页内偏移必须带上——pa 是页基址，
+         * 缺偏移就把页开头（旧镜像头字节）当 blob 头拷（v0.30 首版
+         * 就这么把 user_g 的 fork 头拷进了新镜像，新进程一跑就 svc 7
+         * 乱序）。src_va 跨页推进后每轮重新取页内偏移。 */
+        unsigned long po = src_va & 0xFFFUL;
+        for (unsigned long j = 0; j < chunk; j++)
+            dst[off + j] = *(unsigned char *)(pa + po + j);
+        src_va += chunk;
+        off += chunk;
+    }
     if (blob_len < PAGE_SIZE)      /* 尾页清余，别把旧镜像垃圾带进新代码页 */
         for (unsigned long i = blob_len; i < PAGE_SIZE; i++)
             ((unsigned char *)code)[i] = 0;
+    uart_puts("XE3 copied\r\n");
 
     unsigned long *p1 = (unsigned long *)tl1;
     unsigned long *p2 = (unsigned long *)tl2;
@@ -2359,10 +2422,15 @@ static int exec_proc(const char *blob, unsigned long blob_len, struct exc_frame 
     ff->x[0] = 0;
     ff->elr = PROC_CODE_VA;
     ff->spsr = 0;              /* EL0 SP x，与 fork 子进程帧一致 */
+    uart_puts("XE4 table ok\r\n");
     cp->frame = *ff;           /* 子槽位现场同步换新 */
 
+    uart_puts("XE5 old freed\r\n");
     __asm__ volatile("msr ttbr0_el1, %0\nisb" :: "r"(cp->ttbr0) : "memory");
     tlb_flush();
+    uart_puts("XE6 switched\r\n");
+    uart_puts("XE7 cur="); uart_puthex64((unsigned long)g_sched_cur);
+    uart_puts(" elr="); uart_puthex64(ff->elr); uart_puts("\r\n");
     return 0;
 }
 
