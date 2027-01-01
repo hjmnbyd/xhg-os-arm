@@ -418,3 +418,36 @@ v0.30 验收：QEMU 三轮输出一致（XSVC 7 fork → XSVC 8 exec → XE1-E7 
 ### 下一班建议
 1. **exec 旧表残留**：exec_proc 把旧五页还池但没清旧 p2/p3 对旧代码/栈页的映射，若旧页被复用可能映射错内容（handover 12-28 遗留）；可考虑 exec 时重算整表或清残留项。
 2. **用户 VA exec 的真进程场景**：当前 demo 源 blob 在自身镜像内；真实场景是 exec 别的进程/内核 VA blob，需确认父表口径（本表 vs 父表）与 COW 拦护的交互。
+
+## 2027-01-01 晚班（跨年夜 20-24 班）
+
+### 本班产出
+
+| 版本 | 内容 | 提交 | 标签 |
+|------|------|------|------|
+| v0.31 | exec 清残留：还池旧五页前扫旧用户表（父表口径），把指向旧五页的 p2/p3 项清零（exec_scrub_residue，handover 12-28 遗留收口） | eef288a | v0.31-exec |
+
+v0.31 验收：fw 演示 fork→exec→wait 全管线三轮输出一致（XSVC 7/8/9 串、XE1-E7 跟踪、H/W 串、子退 6 父退 3）。
+
+### 本班踩坑（重要，后来者必读）
+9. **（v0.31）清残留走父表口径**：exec 第一件事就切内核恒等表，旧用户表只
+   活在 parent_ttbr0 里——scrub 必须拿 parent_ttbr0 扫，别拿 cp->ttbr0
+   （那时已是新表）。scrub 在还池前执行，表页还池后内容就没了。
+10. **（环境）qemu-system-arm 的依赖多重奏**：ldd 报齐一串才装齐——
+    libpmem1（pmdk，tuna 取 1.13.1-1.1ubuntu3，163 404）、librdmacm1t64/
+    libibverbs1（rdma-core）、liburing2、libfuse3-3（注意 noble 包名是
+    fuse3 不是 fuse）、libndctl6（ndctl，libndctl.so.6 在 libndctl6）、
+    libnl-3-200/libnl-route-3-200、libaio1t64、libdaxctl1。librdmacm1t64
+    configure 报依赖错不要紧，qemu 能跑即达标。
+11. **（环境）qemu-system-arm 在 main 分量**：163/ tuna 的 universe 清单里
+    都搜不到，main 里有——pool/main/q/qemu/qemu-system-arm_8.2.2+ds-0ubuntu1_amd64.deb。
+12. **（环境）sframe/jansson**：binutils 缺 libsframe1（pool/main/b/binutils），
+    ld 缺 libjansson4（pool/main/j/jansson）——都是直取 deb dpkg -i 补齐。
+13. **（检索）exec 残留检索口诀**：scrub/残留/还池 → XE 跟踪串。
+
+### 下一班建议
+1. **真实进程 exec 场景**：当前 demo 源 blob 在自身镜像内；真实场景 exec
+   别的进程/内核 VA blob，需确认父表口径（本表 vs 父表）与 COW 拦护的交互
+   （handover 12-30 遗留，本班未动——demo 口径下 scrubs 无副作用，真场景
+   等下轮验证）。
+2. v0.30 遗留的"exec 后旧进程用户表残留"已由 v0.31 清残留收口（还池前扫旧表）。
