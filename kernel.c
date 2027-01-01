@@ -2317,6 +2317,40 @@ static unsigned long user_va_to_pa(unsigned long ttbr0, unsigned long va)
     return d & ~0x1FFFFFUL;
 }
 
+/* v0.31：清残留——exec 还池旧五页前，把旧用户表（父表口径）里指向旧
+ * 五页的项清零，免旧页复用后旧映射还在映射错内容（handover 12-28 遗留）。
+ * L1 表=11、块=01、页=11；代码/栈页走 p3（4K），块项按 2M 对齐比对。 */
+static void exec_scrub_residue(unsigned long old_ttbr0, void *old[5])
+{
+    unsigned long *l1 = (unsigned long *)old_ttbr0;
+    for (int i = 0; i < 512; i++) {
+        unsigned long d = l1[i];
+        if ((d & 3UL) != 3UL)                 /* 表描述符 */
+            continue;
+        unsigned long *p2 = (unsigned long *)(d & ~0xFFFUL);
+        for (int j = 0; j < 512; j++) {
+            unsigned long e = p2[j];
+            if ((e & 3UL) == 3UL) {           /* L2 仍是表 → 走 L3 */
+                unsigned long *p3 = (unsigned long *)(e & ~0xFFFUL);
+                for (int k = 0; k < 512; k++) {
+                    unsigned long pe = p3[k];
+                    if ((pe & 3UL) == 1UL) {   /* 页描述符 */
+                        unsigned long pa = pe & ~0xFFFUL;
+                        for (int m = 0; m < 5; m++)
+                            if (pa == (unsigned long)old[m])
+                                p3[k] = 0;
+                    }
+                }
+            } else if ((e & 3UL) == 1UL) {     /* 2M 块 */
+                unsigned long pa = e & ~0x1FFFFFUL;
+                for (int m = 0; m < 5; m++)
+                    if (pa == (unsigned long)old[m])
+                        p2[j] = 0;
+            }
+        }
+    }
+}
+
 /* v0.30：失败路径统一恢复父表再退（v0.29 失败时留在内核恒等表，
  * 父进程用户代码 VA 必翻译拦）。 */
 static int exec_fail_restore(unsigned long parent_ttbr0, void *pages[5])
@@ -2413,6 +2447,9 @@ static int exec_proc(const char *blob, unsigned long blob_len, struct exc_frame 
     cp->sp_el0 = PROC_STACK_TOP;
     cp->code_len = blob_len;
     cp->wait_target = -1;
+    /* v0.31：清残留——旧五页还池前，把旧用户表里指向旧五页的项清零
+     * （旧页复用后旧映射还在会映射错内容，handover 12-28 遗留建议第一条）。 */
+    exec_scrub_residue(parent_ttbr0, old);
     for (int i = 0; i < 5; i++)
         if (old[i])
             page_free(&gen_head, old[i], &gen_free_cnt, &gen_total,
